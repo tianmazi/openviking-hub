@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   CornerLeftUp,
   FilePlus2,
   FileText,
   Folder,
+  FolderPlus,
   Inbox,
   Info,
   RefreshCw,
@@ -12,17 +13,19 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../lib/tauri";
-import type { ContextLayer, LayeredContent } from "../types/openviking";
+import type { ContextLayer, LayeredContent, VisibilityScope } from "../types/openviking";
 
-const ROOT_SCOPES = [
-  { label: "用户共享记忆", uri: "viking://~/memories/" },
-  { label: "项目知识库", uri: "viking://resources/projects/" },
-  { label: "Inbox 待分拣区", uri: "viking://~/resources/inbox/" },
-  { label: "Agent 私有空间", uri: "viking://agent/" },
-];
+interface ExplorerViewProps {
+  defaultVisibility?: VisibilityScope;
+  inboxUri?: string;
+}
 
 function normalizeDirUri(uri: string): string {
   return uri.endsWith("/") ? uri : `${uri}/`;
+}
+
+function isNotFoundError(err: unknown): boolean {
+  return /(404|not_found|directory not found|no such file)/i.test(String(err));
 }
 
 function parentDirUri(uri: string): string {
@@ -38,15 +41,40 @@ function relativeDisplayPath(uri: string, baseUri: string): string {
   return uri.replace(/^viking:\/\//, "");
 }
 
-export function ExplorerView() {
-  const [rootScopeUri, setRootScopeUri] = useState(ROOT_SCOPES[0].uri);
-  const [scopeUri, setScopeUri] = useState(ROOT_SCOPES[0].uri);
+export function ExplorerView({
+  defaultVisibility = "private",
+  inboxUri = "viking://~/resources/inbox/",
+}: ExplorerViewProps) {
+  const rootScopes = useMemo(() => {
+    const privateProjects = {
+      id: "projects-private",
+      label: "私有项目库",
+      uri: "viking://~/resources/projects/",
+    };
+    const sharedProjects = {
+      id: "projects-shared",
+      label: "共享项目库",
+      uri: "viking://resources/projects/",
+    };
+    return [
+      { id: "memories", label: "用户共享记忆", uri: "viking://~/memories/" },
+      ...(defaultVisibility === "shared"
+        ? [sharedProjects, privateProjects]
+        : [privateProjects, sharedProjects]),
+      { id: "inbox", label: "Inbox 待分拣区", uri: normalizeDirUri(inboxUri) },
+      { id: "agent", label: "Agent 私有空间", uri: "viking://agent/" },
+    ];
+  }, [defaultVisibility, inboxUri]);
+  const [activeRootId, setActiveRootId] = useState("memories");
+  const [scopeUri, setScopeUri] = useState(rootScopes[0].uri);
   const [dirStack, setDirStack] = useState<string[]>([]);
   const [entries, setEntries] = useState<
     Array<{ name: string; uri: string; isDir?: boolean; size?: number }>
   >([]);
   const [submittedSearch, setSubmittedSearch] = useState<string | null>(null);
   const [listError, setListError] = useState<string | null>(null);
+  const [missingDir, setMissingDir] = useState(false);
+  const [initializingDir, setInitializingDir] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [selectedUri, setSelectedUri] = useState<string | null>(null);
@@ -64,14 +92,25 @@ export function ExplorerView() {
   const [showNewInput, setShowNewInput] = useState(false);
   const readReqIdRef = useRef(0);
   const listReqIdRef = useRef(0);
+  const scopeUriRef = useRef(scopeUri);
+  scopeUriRef.current = scopeUri;
 
   const canGoUp = dirStack.length > 0;
   const isDirtyL2 = Boolean(layers && loadedUri === selectedUri && draftL2 !== layers.l2);
+
+  useEffect(() => {
+    if (dirStack.length > 0) return;
+    const matched = rootScopes.find((s) => s.id === activeRootId);
+    if (matched && matched.uri !== scopeUri) {
+      setScopeUri(matched.uri);
+    }
+  }, [rootScopes, activeRootId, dirStack.length, scopeUri]);
 
   const loadList = async (uri: string) => {
     const reqId = ++listReqIdRef.current;
     setSubmittedSearch(null);
     setListError(null);
+    setMissingDir(false);
     try {
       const list = await api.fsLs(uri);
       if (listReqIdRef.current !== reqId) return;
@@ -80,7 +119,32 @@ export function ExplorerView() {
       if (firstFile && !selectedUri) setSelectedUri(firstFile.uri);
     } catch (err) {
       if (listReqIdRef.current !== reqId) return;
-      setListError(`目录加载失败：${String(err)}`);
+      setEntries([]);
+      if (isNotFoundError(err)) {
+        setMissingDir(true);
+      } else {
+        setListError(`目录加载失败：${String(err)}`);
+      }
+    }
+  };
+
+  const handleInitDirectory = async () => {
+    const targetUri = scopeUri;
+    setInitializingDir(true);
+    setListError(null);
+    try {
+      await api.fsMkdir(targetUri);
+      if (scopeUriRef.current === targetUri) {
+        await loadList(targetUri);
+      }
+    } catch (err) {
+      if (scopeUriRef.current === targetUri) {
+        setListError(`目录初始化失败：${String(err)}`);
+      }
+    } finally {
+      if (scopeUriRef.current === targetUri) {
+        setInitializingDir(false);
+      }
     }
   };
 
@@ -274,13 +338,13 @@ export function ExplorerView() {
           )}
 
           <div className="flex flex-wrap gap-1">
-            {ROOT_SCOPES.map((s) => (
+            {rootScopes.map((s) => (
               <button
-                key={s.uri}
+                key={s.id}
                 onClick={() => {
                   setSearchQuery("");
                   setSubmittedSearch(null);
-                  setRootScopeUri(s.uri);
+                  setActiveRootId(s.id);
                   setDirStack([]);
                   if (scopeUri === s.uri) {
                     void loadList(s.uri);
@@ -289,12 +353,12 @@ export function ExplorerView() {
                   }
                 }}
                 className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] border transition-colors ${
-                  rootScopeUri === s.uri
+                  activeRootId === s.id
                     ? "bg-indigo-500/15 text-indigo-300 border-indigo-500/30"
                     : "bg-surface-2 text-zinc-400 border-border-subtle hover:text-zinc-200"
                 }`}
               >
-                {s.uri.includes("inbox") && <Inbox className="w-3 h-3" />}
+                {s.id === "inbox" && <Inbox className="w-3 h-3" />}
                 {s.label}
               </button>
             ))}
@@ -384,6 +448,26 @@ export function ExplorerView() {
               </div>
             );
           })}
+          {missingDir && (
+            <div className="p-5 rounded-lg border border-dashed border-border-subtle bg-surface-0/50 text-center space-y-2.5">
+              <div className="text-xs text-zinc-400">目录尚未初始化（暂无内容）</div>
+              <div className="font-mono text-[10px] text-zinc-500 break-all">{scopeUri}</div>
+              <button
+                type="button"
+                disabled={initializingDir}
+                onClick={() => void handleInitDirectory()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-[11px] font-medium text-white"
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+                {initializingDir ? "创建中..." : "初始化目录"}
+              </button>
+            </div>
+          )}
+          {!missingDir && !listError && entries.length === 0 && (
+            <div className="p-6 text-center text-xs text-zinc-500">
+              {submittedSearch !== null ? "未找到匹配条目" : "当前目录为空"}
+            </div>
+          )}
         </div>
       </div>
 

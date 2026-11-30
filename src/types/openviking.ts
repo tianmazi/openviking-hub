@@ -16,6 +16,7 @@ export type ChangeAction =
   | "move_from_inbox"
   | "promote_to_index"
   | "demote_from_index"
+  | "reclassify"
   | "archive"
   | "wiki_compile";
 export type RiskLevel = "low" | "medium" | "high";
@@ -139,6 +140,7 @@ export interface PolicyConfig {
       max_index_entry_bytes?: number;
       incremental_mode?: boolean;
       verify_against_transcripts?: boolean;
+      reclassify_misplaced?: boolean;
       compile_wiki: boolean;
       auto_snapshot_before_run: boolean;
       require_human_review: boolean;

@@ -8,11 +8,13 @@ use crate::policy::model::{
     ChangeAction, KnowledgeRelation, MemoryCategory, PendingMemoryChange, PolicyConfig,
     ReflectorMode, ReviewStatus, RiskLevel,
 };
-use crate::policy::router::{is_protected_rule_path, USER_MEMORIES_URI};
+use crate::policy::router::{
+    detect_local_path_signals, is_protected_rule_path, user_memory_category, USER_MEMORIES_URI,
+};
 use crate::provenance::{
-    has_index_priority_high, is_write_gate_verified, parse_frontmatter, render_frontmatter,
-    split_frontmatter, stamp_expired, stamp_index_priority_high, stamp_index_priority_normal,
-    stamp_superseded, MemoryProvenance,
+    has_index_priority_high, is_expired, is_superseded, is_write_gate_verified, parse_frontmatter,
+    render_frontmatter, split_frontmatter, stamp_expired, stamp_index_priority_high,
+    stamp_index_priority_normal, stamp_superseded, MemoryProvenance,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -49,9 +51,11 @@ pub async fn run_dreaming(
     let stale_cutoff = now - (policy.lifecycle.archival.stale_days as i64 * 86_400);
     let demote_cutoff = now - (policy.lifecycle.dreaming.demote_stale_days as i64 * 86_400);
     let last_scan_key = format!("dreaming.last_scan_ts.{profile_key}");
+    let last_reclassify_key = format!("dreaming.last_reclassify_ts.{profile_key}");
     // Evidence has its own sequence. An outbox watermark cannot be reused here.
     let last_transcript_key = format!("dreaming.last_transcript_seq.{profile_key}");
     let last_scan_ts: i64 = db.get_kv(&last_scan_key)?.and_then(|v| v.parse().ok()).unwrap_or(0);
+    let last_reclassify_ts: i64 = db.get_kv(&last_reclassify_key)?.and_then(|v| v.parse().ok()).unwrap_or(0);
     let dreaming = &policy.lifecycle.dreaming;
     let archival = &policy.lifecycle.archival;
     let verify_transcripts = dreaming.verify_against_transcripts
@@ -77,6 +81,7 @@ pub async fn run_dreaming(
         "promote": 0,
         "demote": 0,
         "archive": 0,
+        "reclassify": 0,
         "ttl_expired": 0,
         "transcript_verify": 0,
         "wiki_compile": 0,
@@ -162,8 +167,14 @@ pub async fn run_dreaming(
 
     // Analyzer 2 & 3: Semantic Conflict/Dedupe Merger + Hot Promote (with Write-Gate) + Cold Archival
     let mut seen_merge_pairs: HashSet<(String, String)> = HashSet::new();
+    let mut reserved_reclassify_dests: HashSet<String> = HashSet::new();
     if let Some(mem_tree) = mem_tree {
-        for item in listing_entries(&mem_tree) {
+        let mem_entries = listing_entries(&mem_tree);
+        let existing_uris: HashSet<String> = mem_entries
+            .iter()
+            .filter_map(|item| file_uri(item).map(str::to_owned))
+            .collect();
+        for item in mem_entries {
             let Some(uri) = file_uri(item) else {
                 continue;
             };
@@ -171,6 +182,7 @@ pub async fn run_dreaming(
                 continue;
             }
             let category = MemoryCategory::from_uri(uri);
+            let exact_mem_cat = user_memory_category(uri);
             let stat = hit_stats.get(uri);
             let hit_count = stat.map(|s| s.hit_count).unwrap_or(0);
             let last_hit = stat.map(|s| s.last_hit_at).unwrap_or(0);
@@ -184,17 +196,27 @@ pub async fn run_dreaming(
                 || last_scan_ts == 0
                 || mod_time_ts.is_none_or(|ts| ts >= last_scan_ts)
                 || last_hit >= last_scan_ts;
+            let is_reclassify_eligible = !policy.lifecycle.dreaming.incremental_mode
+                || last_reclassify_ts == 0
+                || mod_time_ts.is_none_or(|ts| ts >= last_reclassify_ts)
+                || last_hit >= last_reclassify_ts;
             let analyze_mutable = is_recently_changed_or_hit && policy.lifecycle.is_mutable(category);
             let can_verify = verify_transcripts && analyze_mutable
                 && excerpt_max_seq.is_some() && verified_against_transcripts_count < 5;
             let can_merge = dreaming.dedupe_and_merge && analyze_mutable;
+            let can_reclassify = dreaming.reclassify_misplaced
+                && is_reclassify_eligible
+                && exact_mem_cat.is_some_and(|c| {
+                    policy.lifecycle.is_mutable(c)
+                        && matches!(c, MemoryCategory::Preferences | MemoryCategory::Profile)
+                });
             let can_check_ttl = archival.enabled && archival.respect_ttl_expiry;
             let can_promote = dreaming.promote_hot_notes && hit_count >= 5 && agents.len() >= 2;
             let can_archive_cold = archival.enabled && hit_count < archival.min_hit_count
                 && ((hit_count > 0 && last_hit < stale_cutoff)
                     || (hit_count == 0 && mod_time_ts.is_some_and(|ts| ts < stale_cutoff)));
             if !(can_check_ttl || dreaming.demote_cold_index || can_promote || can_archive_cold
-                || can_verify || can_merge)
+                || can_verify || can_merge || can_reclassify)
             {
                 continue;
             }
@@ -277,6 +299,59 @@ pub async fn run_dreaming(
                         counts["archive"] = json!(counts["archive"].as_u64().unwrap_or(0) + 1);
                         counts["ttl_expired"] =
                             json!(counts["ttl_expired"].as_u64().unwrap_or(0) + 1);
+                        continue;
+                    }
+                }
+            }
+
+            // Propose moving machine-specific notes out of global preferences and profile.
+            if let Some(raw) = cached_content.as_ref().filter(|raw| {
+                can_reclassify && !is_superseded(raw) && !is_expired(raw, now)
+            }) {
+                let signals = detect_local_path_signals(raw);
+                if !signals.is_empty() {
+                    let from_cat = exact_mem_cat.unwrap_or(category);
+                    let file_name = uri.rsplit('/').next().unwrap_or("memory.md");
+                    let dest = unique_entity_dest(
+                        file_name,
+                        uri,
+                        &existing_uris,
+                        &reserved_reclassify_dests,
+                    );
+                    if dest != uri
+                        && !is_protected_rule_path(policy, &dest)
+                        && !db.is_pinned_for_profile(&profile_key, &dest)?
+                    {
+                        reserved_reclassify_dests.insert(dest.clone());
+                        let change = PendingMemoryChange {
+                            id: format!("chg-{}", Uuid::new_v4().simple()),
+                            run_id: run_id.clone(),
+                            snapshot_id: None,
+                            created_at: now,
+                            action: ChangeAction::Reclassify,
+                            risk_level: RiskLevel::Medium,
+                            target_uri: uri.to_string(),
+                            destination_uri: Some(dest),
+                            category: MemoryCategory::Entities,
+                            base_hash: Some(sha256_hex(raw)),
+                            before_content: Some(raw.clone()),
+                            after_content: Some(raw.clone()),
+                            rationale: format!(
+                                "检测到 {} 记忆包含本机绝对路径（{}），建议迁移至 entities/ 目录以避免污染跨设备/跨项目全局偏好召回。",
+                                from_cat.as_str(), signals.join(", ")
+                            ),
+                            evidence_json: json!({
+                                "source": "scope_hygiene",
+                                "from_category": from_cat.as_str(),
+                                "to_category": "entities",
+                                "matched_signals": signals
+                            })
+                            .to_string(),
+                            status: ReviewStatus::Pending,
+                        };
+                        db.insert_pending_change_for_profile(&profile_key, &change)?;
+                        staged.push(change);
+                        counts["reclassify"] = json!(counts["reclassify"].as_u64().unwrap_or(0) + 1);
                         continue;
                     }
                 }
@@ -721,6 +796,9 @@ pub async fn run_dreaming(
     if !keep_notes_in_scope {
         db.set_kv(&last_scan_key, &now.to_string())?;
     }
+    if dreaming.reclassify_misplaced && !had_transient_scan_error {
+        db.set_kv(&last_reclassify_key, &now.to_string())?;
+    }
     if let Some(max_seq) = excerpt_max_seq.filter(|_| {
         transcript_verify_succeeded > 0
             && !had_transcript_verify_error
@@ -873,6 +951,35 @@ async fn apply_changes_internal(
             )?;
             conflict_ids.push(chg.id.clone());
             continue;
+        }
+        if chg.action == ChangeAction::Reclassify {
+            if let Some(dest) = chg.destination_uri.as_deref() {
+                match read_text(client, dest).await {
+                    Ok(_) => {
+                        db.finish_claimed_change_for_profile(
+                            &profile_key,
+                            chg,
+                            None,
+                            ReviewStatus::Conflict.as_str(),
+                        )?;
+                        conflict_ids.push(chg.id.clone());
+                        continue;
+                    }
+                    Err(error) if is_not_found(&error) => {}
+                    Err(error) => {
+                        db.release_claim_for_profile(
+                            &profile_key,
+                            std::slice::from_ref(chg),
+                            retry_status,
+                        )?;
+                        failed_items.push((
+                            chg.id.clone(),
+                            format!("Could not verify destination {dest}: {error}"),
+                        ));
+                        continue;
+                    }
+                }
+            }
         }
 
         match execute_change(client, chg, peer, mark_verified).await {
@@ -1058,41 +1165,58 @@ async fn execute_change(
                 .map(|_| ())
                 .map_err(|e| ExecuteError::Clean(e.to_string()))
         }
-        ChangeAction::MoveFromInbox | ChangeAction::Archive => {
+        ChangeAction::MoveFromInbox | ChangeAction::Archive | ChangeAction::Reclassify => {
             let dest = change
                 .destination_uri
                 .as_deref()
                 .ok_or_else(|| ExecuteError::Clean("missing destination_uri".into()))?;
+            if change.action == ChangeAction::Reclassify {
+                if let Some(parent) = parent_dir_uri(dest) {
+                    let _ = client.mkdir(&parent).await;
+                }
+            }
             client
                 .mv(&change.target_uri, dest)
                 .await
                 .map_err(|e| ExecuteError::Clean(e.to_string()))?;
-            if change.action == ChangeAction::Archive {
-                if let Some(stamped) = change.after_content.as_deref() {
-                    if let Err(error) = client.write_content(dest, stamped).await {
-                        let error = format!("Could not stamp archive {dest}: {error}");
-                        client.mv(dest, &change.target_uri).await.map_err(|compensation| {
-                            ExecuteError::Partial {
+            let before = change.before_content.as_deref();
+            let after = change.after_content.as_deref();
+            let (kind, after) = match change.action {
+                ChangeAction::Archive => ("archive", after),
+                ChangeAction::Reclassify => (
+                    "reclassified memory",
+                    after.filter(|&after| before != Some(after)),
+                ),
+                _ => ("inbox note", None),
+            };
+            if let Some(after) = after {
+                if let Err(error) = client.write_content(dest, after).await {
+                    let error = if change.action == ChangeAction::Archive {
+                        format!("Could not stamp archive {dest}: {error}")
+                    } else {
+                        format!("Could not write reclassified memory {dest}: {error}")
+                    };
+                    client.mv(dest, &change.target_uri).await.map_err(|compensation| {
+                        ExecuteError::Partial {
+                            message: format!(
+                                "{error}; could not move {kind} back to {}: {compensation}",
+                                change.target_uri
+                            ),
+                            primary_only: false,
+                        }
+                    })?;
+                    if let Some(before) = before {
+                        client
+                            .write_content(&change.target_uri, before)
+                            .await
+                            .map_err(|compensation| ExecuteError::Partial {
                                 message: format!(
-                                    "{error}; could not move archive back to {}: {compensation}",
-                                    change.target_uri
+                                    "{error}; could not restore original {kind} content: {compensation}"
                                 ),
                                 primary_only: false,
-                            }
-                        })?;
-                        if let Some(before) = change.before_content.as_deref() {
-                            client
-                                .write_content(&change.target_uri, before)
-                                .await
-                                .map_err(|compensation| ExecuteError::Partial {
-                                    message: format!(
-                                        "{error}; could not restore original archive content: {compensation}"
-                                    ),
-                                    primary_only: false,
-                                })?;
-                        }
-                        return Err(ExecuteError::Clean(error));
+                            })?;
                     }
+                    return Err(ExecuteError::Clean(error));
                 }
             }
             Ok(())
@@ -1206,13 +1330,13 @@ async fn rollback_change(
                 None => client.snapshot_restore_scoped(snap_id, Some(target)).await,
             }
         }
-        ChangeAction::MoveFromInbox | ChangeAction::Archive => {
+        ChangeAction::MoveFromInbox | ChangeAction::Archive | ChangeAction::Reclassify => {
             let dest = change
                 .destination_uri
                 .as_deref()
                 .ok_or("missing destination_uri")?;
             match (client.mv(dest, target).await, before) {
-                (Ok(response), Some(content)) if change.action == ChangeAction::Archive => {
+                (Ok(response), Some(content)) if change.action != ChangeAction::MoveFromInbox => {
                     client.write_content(target, content).await.map_err(|e| e.to_string())?;
                     Ok(response)
                 }
@@ -1392,6 +1516,39 @@ fn mark_frontmatter_verified(raw: &str) -> String {
         }
     }
     raw.to_string()
+}
+
+fn unique_entity_dest(
+    file_name: &str,
+    source_uri: &str,
+    existing_uris: &HashSet<String>,
+    reserved: &HashSet<String>,
+) -> String {
+    let base = format!("viking://~/memories/entities/{file_name}");
+    if !existing_uris.contains(&base) && !reserved.contains(&base) {
+        return base;
+    }
+    let tag = &sha256_hex(source_uri)[..8];
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        _ => (file_name, String::new()),
+    };
+    let mut candidate = format!("viking://~/memories/entities/{stem}-{tag}{ext}");
+    let mut suffix = 2usize;
+    while existing_uris.contains(&candidate) || reserved.contains(&candidate) {
+        candidate = format!("viking://~/memories/entities/{stem}-{tag}-{suffix}{ext}");
+        suffix += 1;
+    }
+    candidate
+}
+
+fn parent_dir_uri(uri: &str) -> Option<String> {
+    let trimmed = uri.trim().trim_end_matches('/');
+    let idx = trimmed.rfind('/')?;
+    if idx <= "viking://".len() {
+        return None;
+    }
+    Some(format!("{}/", &trimmed[..idx]))
 }
 
 fn build_transcript_excerpt(

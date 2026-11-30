@@ -267,7 +267,12 @@ export default function App() {
               onNotify={pushToast}
             />
           )}
-          {activeTab === "explorer" && <ExplorerView />}
+          {activeTab === "explorer" && (
+            <ExplorerView
+              defaultVisibility={policy?.global.default_visibility ?? "private"}
+              inboxUri={policy?.routing.inbox_uri ?? "viking://~/resources/inbox/"}
+            />
+          )}
           {activeTab === "dreaming" && (
             <DreamingWorkbench
               changes={changes}

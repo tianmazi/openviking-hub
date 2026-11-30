@@ -3,7 +3,8 @@ use ov_core::dreaming::db::{DesktopDb, RecallEvent, RecallHitRecord};
 use ov_core::ov_client::{ContextSearchRequest, FindRequest, OvClient};
 use ov_core::policy::model::{AgentId, ContextLayer, MemoryCategory, PolicyConfig};
 use ov_core::policy::router::{
-    is_foreign_agent_private_uri, is_protected_rule_path, project_peer, resolve_route_for_agent,
+    detect_local_path_signals, is_foreign_agent_private_uri, is_protected_rule_path, project_peer,
+    resolve_route_for_agent, user_memory_category, USER_MEMORIES_URI,
 };
 use ov_core::policy::store::PolicyStore;
 use ov_core::provenance::{
@@ -13,6 +14,10 @@ use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::time::Instant;
 use uuid::Uuid;
+
+const REMEMBER_CATEGORIES: [&str; 7] = [
+    "profile", "preferences", "entities", "events", "cases", "patterns", "resource",
+];
 
 pub async fn run_stdio_server(agent: AgentId) -> anyhow::Result<()> {
     let stdin = io::stdin();
@@ -124,7 +129,12 @@ fn tool_definitions() -> Value {
                     "uri": { "type": "string", "description": "Optional target viking:// URI (auto-routed if omitted)" },
                     "content": { "type": "string", "description": "Markdown content to store" },
                     "visibility": { "type": "string", "enum": ["shared", "private"], "description": "Use 'private' to isolate into this agent's private namespace when enabled" },
-                    "verified": { "type": "boolean", "description": "Optional verification flag for Write-Gate provenance" }
+                    "verified": { "type": "boolean", "description": "Optional verification flag for Write-Gate provenance" },
+                    "category": {
+                        "type": "string",
+                        "enum": REMEMBER_CATEGORIES,
+                        "description": "Knowledge hierarchy category when uri is omitted: use 'profile'/'preferences' ONLY for cross-project, machine-agnostic habits (no local file paths); use 'entities' for concrete projects, servers, or local runbook paths; use 'events'/'cases'/'patterns' for dated logs, troubleshooting cases, or reusable patterns; use 'resource' for current workspace docs."
+                    }
                 },
                 "required": ["content"]
             }
@@ -269,37 +279,65 @@ pub(crate) async fn call_tool(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
-            let cwd = std::env::current_dir().unwrap_or_default();
-            let route = resolve_route_for_agent(policy, &cwd, Some(agent));
-            let base_prefix = if visibility == "private" {
-                route
-                    .agent_private_memory_uri
-                    .as_deref()
-                    .unwrap_or(&route.target_memory_uri)
+            let category = args
+                .get("category")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            if let Some(cat) = category.as_deref() {
+                if !REMEMBER_CATEGORIES.contains(&cat) {
+                    return Err(format!(
+                        "Invalid category '{cat}'. Expected one of: {}",
+                        REMEMBER_CATEGORIES.join(", ")
+                    ));
+                }
+            }
+            let local_signals = detect_local_path_signals(content);
+            let explicit_uri = args.get("uri").and_then(Value::as_str);
+            let mut rerouted_from_category = None;
+            let uri = if let Some(uri) = explicit_uri {
+                uri.to_owned()
             } else {
-                &route.target_resource_uri
+                let cwd = std::env::current_dir().unwrap_or_default();
+                let route = resolve_route_for_agent(policy, &cwd, Some(agent));
+                let base_prefix = if visibility == "private" {
+                    route.agent_private_memory_uri.unwrap_or(route.target_memory_uri)
+                } else {
+                    match category.as_deref() {
+                        Some(cat @ ("preferences" | "profile")) if !local_signals.is_empty() => {
+                            rerouted_from_category = Some(cat);
+                            format!("{USER_MEMORIES_URI}entities/")
+                        }
+                        Some("resource") | None => route.target_resource_uri,
+                        Some(cat) => format!("{USER_MEMORIES_URI}{cat}/"),
+                    }
+                };
+                let base = base_prefix.trim_end_matches('/');
+                let separator = match base {
+                    "viking:" => "//",
+                    "" => "",
+                    _ => "/",
+                };
+                let suffix = Uuid::new_v4().simple().to_string();
+                format!(
+                    "{base}{separator}note-{}-{}.md",
+                    Utc::now().format("%Y%m%d-%H%M%S"),
+                    &suffix[..4],
+                )
             };
 
-            let uri = args
-                .get("uri")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| {
-                    let base = base_prefix.trim_end_matches('/');
-                    let separator = match base {
-                        "viking:" => "//",
-                        "" => "",
-                        _ => "/",
-                    };
-                    let suffix = Uuid::new_v4().simple().to_string();
-                    format!(
-                        "{base}{separator}note-{}-{}.md",
-                        Utc::now().format("%Y%m%d-%H%M%S"),
-                        &suffix[..4],
-                    )
-                });
-
             check_access(&uri)?;
+            if explicit_uri.is_some()
+                && !local_signals.is_empty()
+                && matches!(
+                    user_memory_category(&uri),
+                    Some(MemoryCategory::Preferences | MemoryCategory::Profile)
+                )
+            {
+                return Err(format!(
+                    "Machine-local paths ({}) cannot be written to global preferences/ or profile/. Use viking://~/memories/entities/ or a project resource URI, or remove the machine-local path.",
+                    local_signals.join(", ")
+                ));
+            }
             if !policy.global.capture_enabled {
                 if let Some(db) = db {
                     let evt = RecallEvent {
@@ -358,7 +396,14 @@ pub(crate) async fn call_tool(
                 };
                 let _ = db.record_event_for_profile(&client.profile_key(), &evt);
             }
-            Ok(serde_json::to_string_pretty(&res).unwrap_or_else(|_| "ok".to_string()))
+            if let Some(original) = rerouted_from_category {
+                Ok(format!(
+                    "Stored memory at {uri} (rerouted from '{original}' to 'entities' because content contains machine-local paths: {})",
+                    local_signals.join(", ")
+                ))
+            } else {
+                Ok(serde_json::to_string_pretty(&res).unwrap_or_else(|_| "ok".to_string()))
+            }
         }
         "read_uri" => {
             let uri = args

@@ -596,6 +596,58 @@ async fn e2e_mcp_recall_and_capture_are_profile_scoped() {
 }
 
 #[tokio::test]
+async fn e2e_mcp_remember_category_routing_and_hygiene_gate() {
+    const LOCAL_PATH: &str = r"C:\Users\wangshaoyu\docker-hqif-runbook.md";
+    const BAD_URI: &str = "viking://~/memories/preferences/bad.md";
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let url = start_mock_openviking_server(state.clone()).await;
+    let client = test_client(&url, "work");
+    let policy = PolicyConfig::default();
+
+    let rerouted = json!({ "name": "remember", "arguments": {
+        "category": " Preferences ", "content": LOCAL_PATH
+    } });
+    let response = mcp::call_tool(AgentId::Codex, &rerouted, &policy, &client, None)
+        .await.unwrap();
+    assert!(response.contains("rerouted from 'preferences' to 'entities'"));
+    assert!(response.contains(LOCAL_PATH));
+    {
+        let guard = state.lock().unwrap();
+        let (uri, saved) = guard.files.iter().next().unwrap();
+        assert_eq!(guard.files.len(), 1);
+        assert!(uri.starts_with("viking://~/memories/entities/note-"));
+        assert!(response.contains(uri.as_str()));
+        assert_eq!(parse_frontmatter(saved).1, LOCAL_PATH);
+    }
+
+    let rejected = json!({ "name": "remember", "arguments": {
+        "uri": BAD_URI, "content": LOCAL_PATH
+    } });
+    let error = mcp::call_tool(AgentId::Codex, &rejected, &policy, &client, None)
+        .await.unwrap_err();
+    assert!(error.contains("global preferences/ or profile/"));
+    assert!(error.contains(LOCAL_PATH));
+    assert!(error.contains("viking://~/memories/entities/"));
+    {
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.writes, 1);
+        assert!(!guard.files.contains_key(BAD_URI));
+    }
+
+    let clean = json!({ "name": "remember", "arguments": {
+        "category": "preferences", "content": "Always use Conventional Commits."
+    } });
+    let response = mcp::call_tool(AgentId::Codex, &clean, &policy, &client, None)
+        .await.unwrap();
+    let result: Value = serde_json::from_str(&response).unwrap();
+    let uri = result["uri"].as_str().unwrap();
+    assert!(uri.starts_with("viking://~/memories/preferences/note-"));
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.writes, 2);
+    assert_eq!(parse_frontmatter(&guard.files[uri]).1, "Always use Conventional Commits.");
+}
+
+#[tokio::test]
 async fn e2e_mcp_denies_foreign_agent_private_uris() {
     let state = Arc::new(Mutex::new(MockState {
         files: HashMap::from([(CLAUDE_PRIVATE_URI.into(), "Claude private content".into())]),
@@ -1393,6 +1445,67 @@ async fn e2e_recall_and_startup_filter_authoritative_lifecycle_data() {
     state.lock().unwrap().files.insert(USER_MEMORIES.into(), "---\nstatus: superseded\n---\nStale startup material".into());
     let startup = hook::execute_hook("session-start", AgentId::Codex, &payload, &policy, &client, None).await;
     assert!(!startup.contains("Stale startup material"));
+}
+
+#[tokio::test]
+async fn e2e_dreaming_reclassify_misplaced_preference_and_rollback() {
+    const SOURCE: &str = "viking://~/memories/preferences/ops-runbook.md";
+    const DEST: &str = "viking://~/memories/entities/ops-runbook.md";
+    const CLEAN: &str = "viking://~/memories/preferences/git-style.md";
+    const ORIGINAL: &str = r"运维经验沉淀到本机 Markdown 手册（C:\Users\wangshaoyu\docker-hqif-runbook.md），方便下次或其他 agent 快速接手。";
+    const EDITED: &str = "Reviewed ops runbook location.";
+    let state = Arc::new(Mutex::new(MockState {
+        files: HashMap::from([
+            (SOURCE.into(), ORIGINAL.into()),
+            (CLEAN.into(), "Always use Conventional Commits.".into()),
+        ]),
+        ..Default::default()
+    }));
+    let url = start_mock_openviking_server(state.clone()).await;
+    let client = test_client(&url, "work");
+    let db = DesktopDb::open_in_memory().unwrap();
+    let mut policy = PolicyConfig::default();
+    policy.lifecycle.archival.enabled = false;
+    policy.lifecycle.dreaming.dedupe_and_merge = false;
+    policy.lifecycle.dreaming.demote_cold_index = false;
+    policy.lifecycle.dreaming.compile_wiki = false;
+    policy.lifecycle.dreaming.auto_apply_low_risk = true;
+
+    let (run, staged) = run_dreaming(&client, &db, &policy, "e2e-reclassify")
+        .await.unwrap();
+    assert_eq!(staged.len(), 1);
+    let change = &staged[0];
+    assert_eq!(change.target_uri, SOURCE);
+    assert_eq!(change.action, ChangeAction::Reclassify);
+    assert_eq!(change.risk_level, RiskLevel::Medium);
+    assert_eq!(change.status, ReviewStatus::Pending);
+    assert_eq!(change.destination_uri.as_deref(), Some(DEST));
+    assert_eq!(change.category.as_str(), "entities");
+    assert_eq!(change.before_content.as_deref(), Some(ORIGINAL));
+    assert_eq!(change.after_content.as_deref(), Some(ORIGINAL));
+    let summary: Value = serde_json::from_str(&run.summary_json).unwrap();
+    assert_eq!(summary["reclassify"], 1);
+    assert_eq!(summary["auto_applied"], 0);
+    assert_eq!(state.lock().unwrap().writes, 0);
+
+    db.update_change_decision_for_profile(
+        &client.profile_key(), &change.id, ReviewStatus::Accepted, Some(EDITED),
+    ).unwrap();
+    let report = apply_accepted_changes(&client, &db, &policy).await.unwrap();
+    assert_eq!(report.applied_ids, [change.id.clone()]);
+    assert!(report.failed_items.is_empty());
+    {
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.snapshots[0]["paths"], json!([DEST, SOURCE]));
+        assert_eq!(guard.files[DEST], EDITED);
+        assert!(!guard.files.contains_key(SOURCE));
+    }
+
+    rollback_dreaming_run(&client, &db, &run.id).await.unwrap();
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.files[SOURCE], ORIGINAL);
+    assert!(!guard.files.contains_key(DEST));
+    assert_eq!(guard.files[CLEAN], "Always use Conventional Commits.");
 }
 
 #[tokio::test]

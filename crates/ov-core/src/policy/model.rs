@@ -393,6 +393,8 @@ pub struct DreamingPolicy {
     pub cron: String,
     pub session_threshold: u32,
     pub dedupe_and_merge: bool,
+    #[serde(default = "default_true")]
+    pub reclassify_misplaced: bool,
     pub promote_hot_notes: bool,
     pub demote_cold_index: bool,
     pub demote_stale_days: u32,
@@ -418,6 +420,7 @@ impl Default for DreamingPolicy {
             cron: "0 3 * * *".to_string(),
             session_threshold: 10,
             dedupe_and_merge: true,
+            reclassify_misplaced: true,
             promote_hot_notes: true,
             demote_cold_index: true,
             demote_stale_days: 21,
@@ -435,6 +438,10 @@ impl Default for DreamingPolicy {
             reflector_api_key: String::new(),
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -493,6 +500,7 @@ pub enum ChangeAction {
     PromoteToIndex,
     DemoteFromIndex,
     Archive,
+    Reclassify,
     WikiCompile,
 }
 

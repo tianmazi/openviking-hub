@@ -61,6 +61,10 @@ const SOURCE_BADGES: Record<string, { label: string; cls: string }> = {
     label: "索引瘦身",
     cls: "bg-teal-500/15 text-teal-300 border border-teal-500/25",
   },
+  scope_hygiene: {
+    label: "分级清洗",
+    cls: "bg-fuchsia-500/15 text-fuchsia-300 border border-fuchsia-500/25",
+  },
 };
 
 function parseEvidenceMeta(evidenceJson: string): {
@@ -92,6 +96,7 @@ const ACTION_LABELS: Record<ChangeAction, string> = {
   move_from_inbox: "Inbox 分拣",
   promote_to_index: "晋升索引",
   demote_from_index: "下沉目录",
+  reclassify: "分类纠偏",
   archive: "冷记忆归档",
   wiki_compile: "Wiki 编译",
 };
@@ -312,6 +317,7 @@ export function DreamingWorkbench({
             { id: "high_risk", label: `高风险/冲突 (${activeQueue.filter((c) => c.risk_level === "high").length})` },
             { id: "merge", label: "冲突合并" },
             { id: "move_from_inbox", label: "Inbox 分拣" },
+            { id: "reclassify", label: "分类纠偏" },
             { id: "promote_to_index", label: "热记忆晋升" },
             { id: "demote_from_index", label: "索引降级" },
             { id: "archive", label: "冷记忆/TTL归档" },

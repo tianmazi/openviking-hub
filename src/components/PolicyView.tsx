@@ -722,6 +722,25 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
           <label className="inline-flex items-center gap-2">
             <input
               type="checkbox"
+              checked={draft.lifecycle.dreaming.reclassify_misplaced ?? true}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  lifecycle: {
+                    ...draft.lifecycle,
+                    dreaming: {
+                      ...draft.lifecycle.dreaming,
+                      reclassify_misplaced: e.target.checked,
+                    },
+                  },
+                })
+              }
+            />
+            偏好/画像混入本机路径时自动提案迁移至 entities（分类纠偏）
+          </label>
+          <label className="inline-flex items-center gap-2">
+            <input
+              type="checkbox"
               checked={draft.lifecycle.archival.respect_ttl_expiry ?? true}
               onChange={(e) =>
                 setDraft({

@@ -1,11 +1,120 @@
 use crate::fs_util::sha256_hex;
 use crate::platform::{silent_command, PlatformPaths};
-use crate::policy::model::{AgentId, PolicyConfig, ResolvedRoute, RouteMatchSource};
+use crate::policy::model::{AgentId, MemoryCategory, PolicyConfig, ResolvedRoute, RouteMatchSource};
 use globset::{Glob, GlobSetBuilder};
 use std::fs;
 use std::path::Path;
 
 pub const USER_MEMORIES_URI: &str = "viking://~/memories/";
+
+/// Return the exact user-memory category directory only when `uri` points inside
+/// a user memories category folder (never project resources or filename substrings).
+pub fn user_memory_category(uri: &str) -> Option<MemoryCategory> {
+    let lower = uri.trim().to_ascii_lowercase();
+    let path = lower.strip_prefix("viking://")?;
+    if path.starts_with("agent/")
+        || path.starts_with("resources/")
+        || path.starts_with("~/resources/")
+    {
+        return None;
+    }
+    let after_memories = path
+        .strip_prefix("~/memories/")
+        .or_else(|| path.strip_prefix("user/memories/"))
+        .or_else(|| {
+            let rest = path.strip_prefix("user/")?;
+            let (_, tail) = rest.split_once("/memories/")?;
+            Some(tail)
+        })?;
+    match after_memories.split('/').next()? {
+        "profile" => Some(MemoryCategory::Profile),
+        "preferences" => Some(MemoryCategory::Preferences),
+        "entities" => Some(MemoryCategory::Entities),
+        "events" => Some(MemoryCategory::Events),
+        "cases" => Some(MemoryCategory::Cases),
+        "patterns" => Some(MemoryCategory::Patterns),
+        _ => None,
+    }
+}
+
+/// Collect up to three distinct machine-local paths from a Markdown body.
+pub fn detect_local_path_signals(raw: &str) -> Vec<String> {
+    let body = crate::provenance::split_frontmatter(raw).1;
+    let mut signals = Vec::new();
+    let mut offset = 0;
+    while let Some(current) = body[offset..].chars().next() {
+        let rest = &body[offset..];
+        let prefix = &body[..offset];
+        let previous = prefix.chars().next_back();
+        let is_url = ["viking://", "http://", "https://"].iter().any(|scheme| {
+            rest.get(..scheme.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+        });
+        let is_file_scheme = prefix
+            .len()
+            .checked_sub(7)
+            .and_then(|start| prefix.get(start..))
+            .is_some_and(|tail| tail.eq_ignore_ascii_case("file://"));
+        let is_file_triple_slash = prefix
+            .len()
+            .checked_sub(8)
+            .and_then(|start| prefix.get(start..))
+            .is_some_and(|tail| tail.eq_ignore_ascii_case("file:///"));
+        let drive = matches!(rest.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic())
+            && (is_file_triple_slash
+                || previous.is_none_or(|ch| {
+                    ch.is_whitespace() || matches!(ch, '(' | '（' | '[' | '`' | '"' | '\'' | '：' | ':')
+                }));
+        let unc = rest.starts_with(r"\\") && previous != Some('\\');
+        let posix_root = ["/Users/", "/home/", "/etc/", "/var/", "/opt/", "/mnt/"]
+            .into_iter()
+            .find(|root| rest.starts_with(*root))
+            .filter(|_| {
+                (!prefix.ends_with("://") || is_file_scheme)
+                    && !previous.is_some_and(char::is_alphanumeric)
+            });
+
+        if is_url || drive || unc || posix_root.is_some() {
+            let end = rest
+                .find(|ch: char| {
+                    ch.is_whitespace()
+                        || matches!(ch, '）' | '。' | '，' | '`' | '"' | '<' | '>')
+                        || (!is_url && matches!(ch, ')' | '\'' | ']'))
+                        || (is_url && previous == Some('\'') && ch == '\'')
+                })
+                .unwrap_or(rest.len());
+            if !is_url {
+                let path = rest[..end].trim_end_matches([',', '.', ';']);
+                let concrete = if drive {
+                    path.len() > 3
+                } else if unc {
+                    path[2..].split_once('\\').is_some_and(|(host, tail)| {
+                        !host.is_empty()
+                            && !matches!(host, "." | "?")
+                            && !host.contains('/')
+                            && !tail.is_empty()
+                            && !tail.starts_with(['\\', '/'])
+                    })
+                } else {
+                    posix_root.is_some_and(|root| {
+                        path.strip_prefix(root)
+                            .is_some_and(|tail| !tail.is_empty() && !tail.starts_with('/'))
+                    })
+                };
+                if concrete && !signals.iter().any(|signal| signal == path) {
+                    signals.push(path.to_string());
+                    if signals.len() == 3 {
+                        break;
+                    }
+                }
+            }
+            offset += end;
+        } else {
+            offset += current.len_utf8();
+        }
+    }
+    signals
+}
 
 /// Resolve the target OpenViking resource and memory URIs for a given working directory.
 /// Precedence:
@@ -232,6 +341,77 @@ pub fn parse_repo_slug(remote: &str) -> Option<String> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn detects_machine_local_paths_in_markdown() {
+        assert_eq!(
+            detect_local_path_signals(r"运维经验沉淀到本机 Markdown 手册（C:\Users\wangshaoyu\docker-hqif-runbook.md），方便下次或其他 agent 快速接手。"),
+            [r"C:\Users\wangshaoyu\docker-hqif-runbook.md"]
+        );
+        assert_eq!(
+            detect_local_path_signals(r"`/Users/alice/runbooks/deploy.md`, /home/bob/notes.md; \\wsl.localhost\Ubuntu\home\bob\a.md."),
+            ["/Users/alice/runbooks/deploy.md", "/home/bob/notes.md", r"\\wsl.localhost\Ubuntu\home\bob\a.md"]
+        );
+        assert_eq!(
+            detect_local_path_signals(r"路径：D:/work/foo.md (\\server\share) \\wsl$\Ubuntu\etc\hosts"),
+            ["D:/work/foo.md", r"\\server\share", r"\\wsl$\Ubuntu\etc\hosts"]
+        );
+        assert_eq!(
+            detect_local_path_signals("/etc/hosts /var/log /opt/tools /mnt/d"),
+            ["/etc/hosts", "/var/log", "/opt/tools"]
+        );
+        assert_eq!(
+            detect_local_path_signals("/mnt/d, /mnt/d; /etc/hosts /home/bob /opt/tools"),
+            ["/mnt/d", "/etc/hosts", "/home/bob"]
+        );
+    }
+
+    #[test]
+    fn ignores_urls_frontmatter_and_incomplete_paths() {
+        for content in [
+            "viking://~/memories/preferences/git.md",
+            "[note](viking://~/home/docs) <https://example.com/home/docs>",
+            "HTTP://example.com/?file=C:/work/foo.md ftp:///home/docs",
+            "https://example.com/archive(v2)/home/docs 'https://example.com/opt/tools'",
+            "Always use Conventional Commits",
+            r"wordC:\work 机器D:/work abc/home/bob C:\ D:/ /Users/ \\server\",
+            "---\r\nlocal: C:\\work\\notes.md\r\nroot: /etc/hosts\r\n---\r\nClean body",
+        ] {
+            assert!(detect_local_path_signals(content).is_empty(), "{content}");
+        }
+        assert_eq!(
+            detect_local_path_signals("[runbook](file:///home/alice/runbook.md)"),
+            ["/home/alice/runbook.md"]
+        );
+        assert_eq!(
+            detect_local_path_signals("[win](file:///C:/Users/alice/runbook.md)"),
+            ["C:/Users/alice/runbook.md"]
+        );
+    }
+
+    #[test]
+    fn exact_user_memory_category_matches_directory_only() {
+        assert_eq!(
+            user_memory_category("viking://~/memories/preferences/ops.md"),
+            Some(MemoryCategory::Preferences)
+        );
+        assert_eq!(
+            user_memory_category("viking://user/alice/memories/profile/bio.md"),
+            Some(MemoryCategory::Profile)
+        );
+        assert_eq!(
+            user_memory_category("viking://~/memories/cases/profile-sync.md"),
+            Some(MemoryCategory::Cases)
+        );
+        assert_eq!(
+            user_memory_category("viking://resources/projects/profile/runbook.md"),
+            None
+        );
+        assert_eq!(
+            user_memory_category("viking://agent/codex/memories/preferences/local.md"),
+            None
+        );
+    }
 
     #[test]
     fn stable_project_identity() {

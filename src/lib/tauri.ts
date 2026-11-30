@@ -451,6 +451,11 @@ export const api = {
     ];
   },
 
+  async fsMkdir(uri: string): Promise<unknown> {
+    if (isTauriRuntime()) return callTauri("fs_mkdir", { uri });
+    return { status: "ok", uri };
+  },
+
   async fsDelete(uri: string, recursive = false): Promise<unknown> {
     if (isTauriRuntime()) return callTauri("fs_delete", { uri, recursive });
     return { status: "ok", uri };
