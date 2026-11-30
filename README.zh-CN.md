@@ -73,10 +73,13 @@ flowchart LR
 > **本机还没启动 OpenViking Server？** 用 `uv` 或 Docker 约 1 分钟即可拉起本地服务（详见 [OpenViking 官方快速开始](https://docs.openviking.ai/en/getting-started/02-quickstart)）：
 > ```bash
 > # 方式 A：uv（Python 3.13）
-> uv tool install --python 3.13 openviking && openviking-server init && openviking-server
+> uv tool install --python 3.13 openviking
+> openviking-server init
+> openviking-server
 >
-> # 方式 B：Docker（国内如拉取慢可替换为 openviking-cn-beijing.cr.volces.com/volcengine/openviking:latest）
-> docker run -d --name openviking -p 127.0.0.1:1933:1933 -v ~/.openviking:/app/.openviking ghcr.io/volcengine/openviking:latest
+> # 方式 B：Docker（首次使用需执行 init 初始化配置；国内如拉取慢可替换为 openviking-cn-beijing.cr.volces.com/volcengine/openviking:latest）
+> docker run -d --name openviking -p 127.0.0.1:1933:1933 -v "$HOME/.openviking:/app/.openviking" ghcr.io/volcengine/openviking:latest
+> docker exec -it openviking openviking-server init
 > ```
 > 如果只想先体验界面，直接运行 `npm run dev` 即可进入零后端 Mock 预览模式。
 

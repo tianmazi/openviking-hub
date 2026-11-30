@@ -71,10 +71,13 @@ Open **OpenViking Hub**, enter your OpenViking server URL and API Key (multi-pro
 > **Don't have a local OpenViking Server running yet?** Spin one up in ~1 minute with either `uv` or Docker (see [OpenViking Quickstart](https://docs.openviking.ai/en/getting-started/02-quickstart)):
 > ```bash
 > # Option A: uv (Python 3.13)
-> uv tool install --python 3.13 openviking && openviking-server init && openviking-server
+> uv tool install --python 3.13 openviking
+> openviking-server init
+> openviking-server
 >
-> # Option B: Docker
-> docker run -d --name openviking -p 127.0.0.1:1933:1933 -v ~/.openviking:/app/.openviking ghcr.io/volcengine/openviking:latest
+> # Option B: Docker (run init once on a fresh ~/.openviking directory)
+> docker run -d --name openviking -p 127.0.0.1:1933:1933 -v "$HOME/.openviking:/app/.openviking" ghcr.io/volcengine/openviking:latest
+> docker exec -it openviking openviking-server init
 > ```
 > Want to explore the UI first without a server? Run `npm run dev` for the built-in mock preview.
 

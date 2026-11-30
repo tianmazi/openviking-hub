@@ -344,26 +344,30 @@ impl DesktopDb {
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![event_id], |r| {
-                let injected: i64 = r.get(2)?;
-                let reason: String = r.get(3)?;
-                Ok(RecallHitRecord {
-                    memory_uri: r.get(0)?,
-                    score: r.get(1)?,
-                    injected: injected != 0,
-                    reason: if reason.is_empty() {
-                        if injected != 0 { "injected".to_string() } else { "skipped".to_string() }
-                    } else {
-                        reason
-                    },
-                })
-            })
+            .query_map(params![event_id], map_recall_hit_row)
             .map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|e| e.to_string())?);
-        }
-        Ok(out)
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn list_recall_hits_for_profile_event(
+        &self,
+        profile_key: &str,
+        event_id: &str,
+    ) -> Result<Vec<RecallHitRecord>, String> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT h.memory_uri, h.score, h.injected, h.reason
+                 FROM recall_hits h
+                 INNER JOIN recall_events e ON e.id = h.event_id
+                 WHERE h.event_id = ?1 AND e.profile_key = ?2
+                 ORDER BY h.injected DESC, h.score DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![event_id, profile_key], map_recall_hit_row)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
     }
 
     pub fn list_events_for_profile(
@@ -915,6 +919,25 @@ fn refresh_run_outcomes(conn: &Connection, profile_key: &str, run_id: &str) -> r
     Ok(())
 }
 
+fn map_recall_hit_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RecallHitRecord> {
+    let injected: i64 = r.get(2)?;
+    let reason: String = r.get(3)?;
+    Ok(RecallHitRecord {
+        memory_uri: r.get(0)?,
+        score: r.get(1)?,
+        injected: injected != 0,
+        reason: if reason.is_empty() {
+            if injected != 0 {
+                "injected_legacy".to_string()
+            } else {
+                "skipped".to_string()
+            }
+        } else {
+            reason
+        },
+    })
+}
+
 fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DreamingRun> {
     Ok(DreamingRun {
         id: row.get(0)?,
@@ -1235,5 +1258,34 @@ mod tests {
         assert_eq!(loaded[0].reason, "injected_l1");
         assert_eq!(loaded[1].reason, "expired");
         assert_eq!(loaded[2].reason, "below_min_score");
+
+        // Profile-scoped lookup must isolate hits across profiles and preserve neutral legacy label.
+        let evt = RecallEvent {
+            id: "ev-inspect-profile".into(),
+            agent_id: "codex".into(),
+            event_type: "recall".into(),
+            query: Some("q".into()),
+            target_uri: None,
+            layer: Some("l1".into()),
+            tokens_used: 10,
+            latency_ms: 5,
+            blocked_by_privacy: false,
+            created_at: 100,
+        };
+        db.record_event_for_profile("work", &evt).unwrap();
+        db.record_recall_hit_details(
+            &evt.id,
+            &[RecallHitRecord {
+                memory_uri: "viking://~/memories/preferences/legacy.md".into(),
+                score: 0.88,
+                injected: true,
+                reason: String::new(),
+            }],
+        )
+        .unwrap();
+        let work_hits = db.list_recall_hits_for_profile_event("work", &evt.id).unwrap();
+        assert_eq!(work_hits.len(), 1);
+        assert_eq!(work_hits[0].reason, "injected_legacy");
+        assert!(db.list_recall_hits_for_profile_event("personal", &evt.id).unwrap().is_empty());
     }
 }

@@ -18,21 +18,26 @@ export function ProfileModal({ open, store, onClose, onSaveStore }: ProfileModal
   const [account, setAccount] = useState("");
   const [user, setUser] = useState("");
   const [testResult, setTestResult] = useState<ServerStatus | null>(null);
+  const [testedUrl, setTestedUrl] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState<"uv" | "docker" | null>(null);
 
-  const isLocalTarget = (() => {
+  const localHost = (() => {
+    const raw = (testedUrl ?? url).trim();
     try {
-      const parsed = new URL(url.trim());
-      return ["127.0.0.1", "localhost", "::1"].includes(parsed.hostname.toLowerCase());
+      const parsed = new URL(raw);
+      return parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
     } catch {
-      return /(127\.0\.0\.1|localhost)/i.test(url);
+      const m = raw.match(/(127\.0\.0\.1|localhost|\[?::1\]?)/i);
+      return m ? m[1].replace(/^\[|\]$/g, "").toLowerCase() : "";
     }
   })();
+  const isLocalTarget = ["127.0.0.1", "localhost", "::1"].includes(localHost);
+  const isIpv6Local = localHost === "::1";
 
-  const uvCmd = "uv tool install --python 3.13 openviking && openviking-server init && openviking-server";
+  const uvCmd = "uv tool install --python 3.13 openviking\nopenviking-server init\nopenviking-server";
   const dockerCmd =
-    "docker run -d --name openviking -p 127.0.0.1:1933:1933 -v ~/.openviking:/app/.openviking ghcr.io/volcengine/openviking:latest";
+    'docker run -d --name openviking -p 127.0.0.1:1933:1933 -v "$HOME/.openviking:/app/.openviking" ghcr.io/volcengine/openviking:latest\ndocker exec -it openviking openviking-server init';
 
   const copyCommand = async (kind: "uv" | "docker", cmd: string) => {
     try {
@@ -67,11 +72,13 @@ export function ProfileModal({ open, store, onClose, onSaveStore }: ProfileModal
   if (!open || !store) return null;
 
   const handleTest = async () => {
+    const target = url.trim();
     setTesting(true);
     setTestResult(null);
+    setTestedUrl(target);
     try {
       const res = await api.testConnection(
-        url,
+        target,
         apiKey,
         account || undefined,
         user || undefined,
@@ -101,6 +108,7 @@ export function ProfileModal({ open, store, onClose, onSaveStore }: ProfileModal
     setLabel("");
     setApiKey("");
     setTestResult(null);
+    setTestedUrl(null);
   };
 
   const handleDelete = async (key: string) => {
@@ -120,6 +128,7 @@ export function ProfileModal({ open, store, onClose, onSaveStore }: ProfileModal
     setAccount(p.account ?? "");
     setUser(p.user ?? "");
     setTestResult(null);
+    setTestedUrl(null);
   };
 
   return (
@@ -128,10 +137,10 @@ export function ProfileModal({ open, store, onClose, onSaveStore }: ProfileModal
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl bg-surface-1 border border-border-strong rounded-xl shadow-2xl overflow-hidden"
+        className="w-full max-w-2xl max-h-[calc(100vh-2rem)] bg-surface-1 border border-border-strong rounded-xl shadow-2xl overflow-hidden flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-5 py-3.5 border-b border-border-subtle flex items-center justify-between">
+        <div className="px-5 py-3.5 border-b border-border-subtle flex items-center justify-between shrink-0">
           <div>
             <h2 className="text-sm font-semibold text-zinc-100">远端 OpenViking 实例管理</h2>
             <p className="text-[11px] text-zinc-400">
@@ -143,7 +152,7 @@ export function ProfileModal({ open, store, onClose, onSaveStore }: ProfileModal
           </button>
         </div>
 
-        <div className="p-5 grid grid-cols-1 md:grid-cols-5 gap-5">
+        <div className="p-5 grid grid-cols-1 md:grid-cols-5 gap-5 overflow-y-auto min-h-0 flex-1">
           {/* Existing Profiles */}
           <div className="md:col-span-2 space-y-2">
             <div className="text-[11px] font-semibold text-zinc-400 uppercase">已保存实例</div>
@@ -205,7 +214,11 @@ export function ProfileModal({ open, store, onClose, onSaveStore }: ProfileModal
               <label className="text-zinc-400">Server URL</label>
               <input
                 value={url}
-                onChange={(e) => setUrl(e.target.value)}
+                onChange={(e) => {
+                  setUrl(e.target.value);
+                  setTestResult(null);
+                  setTestedUrl(null);
+                }}
                 placeholder="http://127.0.0.1:1933"
                 className="w-full bg-surface-2 border border-border-subtle rounded-lg px-2.5 py-1.5 font-mono text-zinc-200"
               />
@@ -264,7 +277,7 @@ export function ProfileModal({ open, store, onClose, onSaveStore }: ProfileModal
               </div>
             )}
 
-            {testResult && !testResult.reachable && isLocalTarget && (
+            {testResult && !testResult.reachable && testedUrl === url.trim() && isLocalTarget && (
               <div className="p-3 rounded-lg bg-surface-2 border border-amber-500/25 space-y-2.5 text-[11px]">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 font-medium text-amber-200">
@@ -282,13 +295,29 @@ export function ProfileModal({ open, store, onClose, onSaveStore }: ProfileModal
                   </a>
                 </div>
                 <p className="text-zinc-400">
-                  任选以下一种方式在终端启动本地服务，完成后点击重新检测：
+                  任选以下一种方式在终端依次执行（兼容 PowerShell / Bash），完成后点击重新检测：
                 </p>
+                {isIpv6Local && (
+                  <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-amber-500/10 border border-amber-500/20 text-[10px] text-amber-200">
+                    <span>上述命令默认监听 IPv4 127.0.0.1:1933，启动后请改用 http://127.0.0.1:1933 检测。</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUrl("http://127.0.0.1:1933");
+                        setTestResult(null);
+                        setTestedUrl(null);
+                      }}
+                      className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 shrink-0"
+                    >
+                      改用 127.0.0.1
+                    </button>
+                  </div>
+                )}
                 <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2 bg-surface-1 border border-border-subtle rounded px-2 py-1.5">
-                    <div className="min-w-0 flex-1">
-                      <span className="text-[10px] text-zinc-500 mr-1.5">uv:</span>
-                      <code className="font-mono text-[10px] text-zinc-200 break-all">{uvCmd}</code>
+                  <div className="flex items-start justify-between gap-2 bg-surface-1 border border-border-subtle rounded px-2 py-1.5">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="text-[10px] text-zinc-500">uv（Python 3.13）</div>
+                      <pre className="font-mono text-[10px] text-zinc-200 whitespace-pre-wrap break-all m-0">{uvCmd}</pre>
                     </div>
                     <button
                       type="button"
@@ -303,10 +332,10 @@ export function ProfileModal({ open, store, onClose, onSaveStore }: ProfileModal
                       )}
                     </button>
                   </div>
-                  <div className="flex items-center justify-between gap-2 bg-surface-1 border border-border-subtle rounded px-2 py-1.5">
-                    <div className="min-w-0 flex-1">
-                      <span className="text-[10px] text-zinc-500 mr-1.5">Docker:</span>
-                      <code className="font-mono text-[10px] text-zinc-200 break-all">{dockerCmd}</code>
+                  <div className="flex items-start justify-between gap-2 bg-surface-1 border border-border-subtle rounded px-2 py-1.5">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="text-[10px] text-zinc-500">Docker（首次需执行 init 初始化配置）</div>
+                      <pre className="font-mono text-[10px] text-zinc-200 whitespace-pre-wrap break-all m-0">{dockerCmd}</pre>
                     </div>
                     <button
                       type="button"

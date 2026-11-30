@@ -221,8 +221,9 @@ pub fn list_recall_events(
 
 #[tauri::command]
 pub fn list_recall_hits(event_id: String) -> Result<Vec<RecallHitRecord>, String> {
+    let client = OvClient::from_local_config().map_err(|e| e.to_string())?;
     let db = DesktopDb::open_default()?;
-    db.list_recall_hits_for_event(&event_id)
+    db.list_recall_hits_for_profile_event(&client.profile_key(), &event_id)
 }
 
 #[tauri::command]

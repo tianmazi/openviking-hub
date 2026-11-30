@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Activity,
   CheckCircle2,
@@ -34,12 +34,16 @@ const REASON_META: Record<string, { label: string; cls: string }> = {
     label: "已注入 (L0)",
     cls: "bg-emerald-500/15 text-emerald-300 border border-emerald-500/25",
   },
+  injected_legacy: {
+    label: "已注入",
+    cls: "bg-emerald-500/15 text-emerald-300 border border-emerald-500/25",
+  },
   injected_l1: {
     label: "已注入 (自动展开 L1)",
     cls: "bg-emerald-500/20 text-emerald-200 border border-emerald-500/35",
   },
   injected_l2: {
-    label: "已注入 (L2 全文)",
+    label: "已注入 (L2 详情)",
     cls: "bg-emerald-500/20 text-emerald-200 border border-emerald-500/35",
   },
   below_min_score: {
@@ -83,7 +87,9 @@ export function EventsView({ agents, captureEnabled }: EventsViewProps) {
   const [status, setStatus] = useState<ServerStatus | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [hitsByEvent, setHitsByEvent] = useState<Record<string, RecallHitRecord[]>>({});
+  const [hitsErrorByEvent, setHitsErrorByEvent] = useState<Record<string, string>>({});
   const [loadingHitsId, setLoadingHitsId] = useState<string | null>(null);
+  const hitsReqIdRef = useRef<Record<string, number>>({});
 
   const load = () => {
     void api.listRecallEvents(agentFilter || undefined).then(setEvents);
@@ -96,19 +102,37 @@ export function EventsView({ agents, captureEnabled }: EventsViewProps) {
     return () => window.clearInterval(timer);
   }, [agentFilter]);
 
+  const loadHits = async (eventId: string) => {
+    const reqId = (hitsReqIdRef.current[eventId] ?? 0) + 1;
+    hitsReqIdRef.current[eventId] = reqId;
+    setLoadingHitsId(eventId);
+    setHitsErrorByEvent((prev) => {
+      if (!(eventId in prev)) return prev;
+      const next = { ...prev };
+      delete next[eventId];
+      return next;
+    });
+    try {
+      const hits = await api.listRecallHits(eventId);
+      if (hitsReqIdRef.current[eventId] !== reqId) return;
+      setHitsByEvent((prev) => ({ ...prev, [eventId]: hits }));
+    } catch (err) {
+      if (hitsReqIdRef.current[eventId] !== reqId) return;
+      setHitsErrorByEvent((prev) => ({ ...prev, [eventId]: String(err) }));
+    } finally {
+      if (hitsReqIdRef.current[eventId] === reqId) {
+        setLoadingHitsId((curr) => (curr === eventId ? null : curr));
+      }
+    }
+  };
+
   const toggleInspect = async (eventId: string) => {
     if (expandedId === eventId) {
       setExpandedId(null);
       return;
     }
     setExpandedId(eventId);
-    setLoadingHitsId(eventId);
-    try {
-      const hits = await api.listRecallHits(eventId);
-      setHitsByEvent((prev) => ({ ...prev, [eventId]: hits }));
-    } finally {
-      setLoadingHitsId((curr) => (curr === eventId ? null : curr));
-    }
+    await loadHits(eventId);
   };
 
   const observer = (status?.observer ?? {}) as Record<string, unknown>;
@@ -284,7 +308,18 @@ export function EventsView({ agents, captureEnabled }: EventsViewProps) {
                     ) : null}
                   </div>
 
-                  {loadingHitsId !== evt.id && hits.length === 0 ? (
+                  {loadingHitsId !== evt.id && hitsErrorByEvent[evt.id] ? (
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-500/25 text-[11px] text-rose-300">
+                      <span className="truncate">加载候选明细失败：{hitsErrorByEvent[evt.id]}</span>
+                      <button
+                        type="button"
+                        onClick={() => void loadHits(evt.id)}
+                        className="px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 shrink-0"
+                      >
+                        重试
+                      </button>
+                    </div>
+                  ) : loadingHitsId !== evt.id && hits.length === 0 ? (
                     <div className="text-[11px] text-zinc-500 py-2">
                       该事件未记录候选召回明细（如对话采集、启动索引或未命中任何候选）。
                     </div>
