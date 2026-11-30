@@ -955,7 +955,7 @@ async fn apply_changes_internal(
         if chg.action == ChangeAction::Reclassify {
             if let Some(dest) = chg.destination_uri.as_deref() {
                 match read_text(client, dest).await {
-                    Ok(_) => {
+                    Ok(existing) if !existing.trim().is_empty() => {
                         db.finish_claimed_change_for_profile(
                             &profile_key,
                             chg,
@@ -965,6 +965,7 @@ async fn apply_changes_internal(
                         conflict_ids.push(chg.id.clone());
                         continue;
                     }
+                    Ok(_) => {}
                     Err(error) if is_not_found(&error) => {}
                     Err(error) => {
                         db.release_claim_for_profile(

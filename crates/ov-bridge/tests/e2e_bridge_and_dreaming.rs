@@ -1506,6 +1506,25 @@ async fn e2e_dreaming_reclassify_misplaced_preference_and_rollback() {
     assert_eq!(guard.files[SOURCE], ORIGINAL);
     assert!(!guard.files.contains_key(DEST));
     assert_eq!(guard.files[CLEAN], "Always use Conventional Commits.");
+    drop(guard);
+
+    // If an entity already exists at the default filename, staging must pick a non-colliding URI.
+    state.lock().unwrap().files.insert(DEST.into(), "Existing entity content.".into());
+    policy.lifecycle.dreaming.incremental_mode = false;
+    let (_, staged2) = run_dreaming(&client, &db, &policy, "e2e-reclassify-collision").await.unwrap();
+    assert_eq!(staged2.len(), 1);
+    let unique_dest = staged2[0].destination_uri.as_deref().unwrap();
+    assert_ne!(unique_dest, DEST);
+    assert!(unique_dest.starts_with("viking://~/memories/entities/ops-runbook-"));
+    // Concurrent creation of unique_dest before apply must result in a conflict without overwriting.
+    state.lock().unwrap().files.insert(unique_dest.into(), "Concurrent entity.".into());
+    db.update_change_decision_for_profile(
+        &client.profile_key(), &staged2[0].id, ReviewStatus::Accepted, None,
+    ).unwrap();
+    let report2 = apply_accepted_changes(&client, &db, &policy).await.unwrap();
+    assert!(report2.applied_ids.is_empty());
+    assert_eq!(report2.conflict_ids, [staged2[0].id.clone()]);
+    assert_eq!(state.lock().unwrap().files[unique_dest], "Concurrent entity.");
 }
 
 #[tokio::test]
