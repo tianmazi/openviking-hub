@@ -2066,3 +2066,68 @@ async fn e2e_mcp_remember_stamps_project_env_and_machine_metadata() {
     let peer_uri = format!("viking://~/peers/{peer}/memories/");
     assert!(guard.scoped_searches.iter().any(|request| request["target_uri"] == peer_uri));
 }
+
+#[tokio::test]
+async fn e2e_deepseek_harness_mcp_routes_by_explicit_cwd_argument() {
+    const RESOURCE: &str = "viking://~/resources/projects/dsh-app/";
+    let profile_dir = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    std::fs::write(
+        workspace.path().join("RESOURCE_POLICY.md"),
+        format!("resource_uri: {RESOURCE}"),
+    )
+    .unwrap();
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let url = start_mock_openviking_server(state.clone()).await;
+    let client = test_client(&url, "dsh-cwd");
+    let policy = PolicyConfig::default();
+
+    let remember_params = json!({
+        "name": "remember",
+        "arguments": {
+            "content": "Use tokio::task::JoinSet for bounded concurrency.",
+            "cwd": workspace.path().to_string_lossy()
+        }
+    });
+    let res = mcp::call_tool_in_workspace(
+        AgentId::DeepseekHarness,
+        &remember_params,
+        &policy,
+        &client,
+        None,
+        profile_dir.path(),
+    )
+    .await
+    .unwrap();
+    let res: Value = serde_json::from_str(&res).unwrap();
+    let uri = res["uri"].as_str().unwrap();
+    assert!(uri.starts_with(RESOURCE), "Expected workspace resource route, got {uri}");
+    {
+        let guard = state.lock().unwrap();
+        let prov = parse_frontmatter(&guard.files[uri]).0.unwrap();
+        assert_eq!(prov.source_agent, "deepseek-harness");
+        assert_eq!(prov.project.as_deref(), Some("dsh-app"));
+    }
+
+    let recall_params = json!({
+        "name": "recall",
+        "arguments": {
+            "query": "concurrency pattern",
+            "cwd": workspace.path().to_string_lossy()
+        }
+    });
+    mcp::call_tool_in_workspace(
+        AgentId::DeepseekHarness,
+        &recall_params,
+        &policy,
+        &client,
+        None,
+        profile_dir.path(),
+    )
+    .await
+    .unwrap();
+    let peer = project_peer(&resolve_route(&policy, workspace.path())).unwrap();
+    let guard = state.lock().unwrap();
+    assert!(guard.scoped_searches.iter().any(|r| r["target_uri"] == RESOURCE));
+    assert!(guard.scoped_searches.iter().any(|r| r["target_uri"] == format!("viking://~/peers/{peer}/memories/")));
+}

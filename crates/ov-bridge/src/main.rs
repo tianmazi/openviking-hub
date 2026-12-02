@@ -43,11 +43,19 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Mcp { agent } => {
-            let agent_id = AgentId::parse_str(&agent).unwrap_or(AgentId::ClaudeCode);
+            let agent_id = AgentId::parse_str(&agent).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Unknown agent '{agent}'. Expected one of: claude-code, codex, pi, antigravity, deepseek-harness"
+                )
+            })?;
             mcp::run_stdio_server(agent_id).await?;
         }
         Commands::Hook { event, agent } => {
-            let agent_id = AgentId::parse_str(&agent).unwrap_or(AgentId::ClaudeCode);
+            let agent_id = AgentId::parse_str(&agent).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Unknown agent '{agent}'. Expected one of: claude-code, codex, pi, antigravity, deepseek-harness"
+                )
+            })?;
             hook::run_hook(&event, agent_id).await?;
         }
         Commands::Sync { profile } => {

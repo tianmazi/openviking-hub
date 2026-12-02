@@ -14,7 +14,7 @@ use ov_core::provenance::{
 };
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -119,6 +119,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "query": { "type": "string", "description": "Natural language search query" },
                     "target_uri": { "type": "string", "description": "Defaults to the workspace scope. Use a viking:// URI to override it or an empty string for global recall." },
+                    "cwd": { "type": "string", "description": "Optional active workspace directory path for project routing and scope isolation (pass session cwd from global MCP hosts like DeepSeek Harness)." },
                     "limit": { "type": "integer", "description": "Maximum items to return" }
                 },
                 "required": ["query"]
@@ -132,6 +133,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "uri": { "type": "string", "description": "Optional target viking:// URI (auto-routed if omitted)" },
                     "content": { "type": "string", "description": "Markdown content to store" },
+                    "cwd": { "type": "string", "description": "Optional active workspace directory path for project routing and default project tagging (pass session cwd from global MCP hosts like DeepSeek Harness)." },
                     "visibility": { "type": "string", "enum": ["shared", "private"], "description": "Use 'private' to isolate into this agent's private namespace when enabled" },
                     "verified": { "type": "boolean", "description": "Optional verification flag for Write-Gate provenance" },
                     "project": { "type": "string", "description": "Project slug override. Defaults to the current workspace for non-global memories." },
@@ -217,13 +219,15 @@ pub(crate) async fn call_tool_in_workspace(
         }
     };
 
+    let effective_cwd = resolve_effective_cwd(&args, cwd);
+
     match name {
         "recall" => {
             let query = args
                 .get("query")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing query")?;
-            let route = resolve_route_for_agent(policy, cwd, Some(agent));
+            let route = resolve_route_for_agent(policy, &effective_cwd, Some(agent));
             let ctx = RecallContext::from_policy_route(policy, &route, query);
             let explicit_uri = args.get("target_uri").and_then(Value::as_str);
             let peer = if explicit_uri.is_none() { project_peer(&route) } else { None };
@@ -320,7 +324,7 @@ pub(crate) async fn call_tool_in_workspace(
             }
             let local_signals = detect_local_path_signals(content);
             let explicit_uri = args.get("uri").and_then(Value::as_str);
-            let route = resolve_route_for_agent(policy, cwd, Some(agent));
+            let route = resolve_route_for_agent(policy, &effective_cwd, Some(agent));
             let mut rerouted_from_category = None;
             let uri = if let Some(uri) = explicit_uri {
                 uri.to_owned()
@@ -477,6 +481,20 @@ pub(crate) async fn call_tool_in_workspace(
         }
         _ => Err(format!("Unknown tool: {}", name)),
     }
+}
+
+fn resolve_effective_cwd(args: &Value, fallback: &Path) -> PathBuf {
+    let Some(raw) = args
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return fallback.to_path_buf();
+    };
+    ov_core::platform::PlatformPaths::detect()
+        .map(|paths| paths.expand_tilde(Path::new(raw)))
+        .unwrap_or_else(|| PathBuf::from(raw))
 }
 
 #[derive(Debug, Clone, Default)]

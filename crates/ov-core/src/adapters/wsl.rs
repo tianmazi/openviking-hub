@@ -2,7 +2,8 @@ use super::claude_code::{edit_mcp_server, lock_configs, write_configs, ConfigFil
 use super::codex::{read_toml, set_mcp_server};
 use super::deepseek_harness::edit_patch_yaml;
 use serde_json::json;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 /// Inject OpenViking MCP configuration into a WSL distribution's Linux home directory
 /// via UNC path, strictly using LF line endings.
@@ -12,16 +13,22 @@ pub fn inject_wsl_home(
     linux_bridge_path: &str,
 ) -> Result<Vec<String>, String> {
     let home = wsl_home.to_string_lossy().replace('\\', "/");
-    let linux_home = home.strip_prefix("//").and_then(|unc| {
+    let parsed_unc = home.strip_prefix("//").and_then(|unc| {
         let (host, share) = unc.split_once('/')?;
         if !host.eq_ignore_ascii_case("wsl$") && !host.eq_ignore_ascii_case("wsl.localhost") {
             return None;
         }
-        let (distro, home) = share.split_once('/')?;
-        distro.eq_ignore_ascii_case(distro_name)
-            .then(|| format!("/{}", home.trim_end_matches('/')))
+        let (distro, home_rest) = share.split_once('/')?;
+        distro.eq_ignore_ascii_case(distro_name).then(|| {
+            (
+                PathBuf::from(format!("//{host}/{distro}")),
+                format!("/{}", home_rest.trim_end_matches('/')),
+            )
+        })
     });
-    let bridge = resolve_bridge(wsl_home, linux_home.as_deref(), linux_bridge_path)?;
+    let unc_root = parsed_unc.as_ref().map(|(root, _)| root.as_path());
+    let linux_home = parsed_unc.as_ref().map(|(_, home)| home.as_str());
+    let bridge = resolve_bridge(wsl_home, linux_home, linux_bridge_path)?;
     let backup_ns = format!("wsl-{distro_name}");
     let _lock = lock_configs()?;
 
@@ -51,6 +58,7 @@ pub fn inject_wsl_home(
         updated_targets.push("Codex CLI (WSL)".to_string());
     }
     if dsh.original.is_some() || wsl_home.join(".dsh").is_dir() {
+        ensure_wsl_bridge_supports_agent(wsl_home, unc_root, linux_home, &bridge, "deepseek-harness")?;
         dsh_content = edit_patch_yaml(&dsh, Some(&bridge))?;
         edits.push((&dsh, dsh_content.as_deref()));
         updated_targets.push("DeepSeek Harness (WSL)".to_string());
@@ -58,6 +66,34 @@ pub fn inject_wsl_home(
 
     write_configs(&backup_ns, &edits)?;
     Ok(updated_targets)
+}
+
+fn ensure_wsl_bridge_supports_agent(
+    wsl_home: &Path,
+    unc_root: Option<&Path>,
+    linux_home: Option<&str>,
+    bridge: &str,
+    agent: &str,
+) -> Result<(), String> {
+    let candidate = linux_home
+        .and_then(|home| {
+            bridge
+                .strip_prefix(home)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .map(|rel| wsl_home.join(rel))
+        })
+        .or_else(|| unc_root.map(|root| root.join(bridge.trim_start_matches('/'))));
+    let Some(path) = candidate.filter(|p| p.is_file()) else {
+        return Ok(());
+    };
+    let bytes = fs::read(&path)
+        .map_err(|e| format!("Failed to inspect WSL ov-bridge binary {}: {e}", path.display()))?;
+    if !bytes.windows(agent.len()).any(|w| w == agent.as_bytes()) {
+        return Err(format!(
+            "WSL ov-bridge at {bridge} does not support '{agent}' yet. Upgrade the Linux ov-bridge binary in WSL before connecting DeepSeek Harness."
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_bridge(wsl_home: &Path, linux_home: Option<&str>, path: &str) -> Result<String, String> {
@@ -147,6 +183,28 @@ mod tests {
             "/home/dev/.openviking/bin/ov-bridge"
         );
         assert!(resolve_bridge(dir.path(), home, "~dev/bin/ov-bridge").is_err());
+
+        // Older WSL ov-bridge without deepseek-harness support must be rejected.
+        fs::write(bin.join("ov-bridge"), b"ov-bridge claude-code codex").unwrap();
+        let err = ensure_wsl_bridge_supports_agent(
+            dir.path(),
+            None,
+            home,
+            "/home/dev/.openviking/bin/ov-bridge",
+            "deepseek-harness",
+        )
+        .unwrap_err();
+        assert!(err.contains("Upgrade the Linux ov-bridge binary"));
+
+        fs::write(bin.join("ov-bridge"), b"ov-bridge claude-code deepseek-harness").unwrap();
+        ensure_wsl_bridge_supports_agent(
+            dir.path(),
+            None,
+            home,
+            "/home/dev/.openviking/bin/ov-bridge",
+            "deepseek-harness",
+        )
+        .unwrap();
     }
 
     #[test]
