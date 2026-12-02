@@ -1,6 +1,7 @@
 pub mod antigravity;
 pub mod claude_code;
 pub mod codex;
+pub mod deepseek_harness;
 pub mod pi;
 pub mod wsl;
 
@@ -58,6 +59,7 @@ impl AdapterRegistry {
                 Box::new(codex::CodexAdapter),
                 Box::new(pi::PiAdapter),
                 Box::new(antigravity::AntigravityAdapter),
+                Box::new(deepseek_harness::DeepseekHarnessAdapter),
             ],
         }
     }

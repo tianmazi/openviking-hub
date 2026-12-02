@@ -171,6 +171,15 @@ impl Default for BudgetPolicy {
                 max_recall_tokens: Some(4000),
             },
         );
+        agent_overrides.insert(
+            AgentId::DeepseekHarness,
+            AgentBudgetOverride {
+                startup_max_lines: None,
+                startup_max_bytes: None,
+                default_recall_layer: Some(ContextLayer::L1),
+                max_recall_tokens: Some(3000),
+            },
+        );
 
         Self {
             startup_max_lines: 200,
@@ -254,6 +263,7 @@ pub enum AgentId {
     Codex,
     Pi,
     Antigravity,
+    DeepseekHarness,
 }
 
 impl AgentId {
@@ -263,6 +273,7 @@ impl AgentId {
             AgentId::Codex => "codex",
             AgentId::Pi => "pi",
             AgentId::Antigravity => "antigravity",
+            AgentId::DeepseekHarness => "deepseek-harness",
         }
     }
 
@@ -272,6 +283,7 @@ impl AgentId {
             "codex" => Some(AgentId::Codex),
             "pi" => Some(AgentId::Pi),
             "antigravity" | "agy" => Some(AgentId::Antigravity),
+            "deepseek-harness" | "deepseek_harness" | "dsh" => Some(AgentId::DeepseekHarness),
             _ => None,
         }
     }

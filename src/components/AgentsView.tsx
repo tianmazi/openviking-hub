@@ -108,7 +108,7 @@ export function AgentsView({
           <p className="text-xs text-zinc-400 mt-1">
             同时支持{" "}
             <strong className="text-zinc-200 font-medium">Desktop App 桌面端与 CLI</strong>
-            （Codex / Antigravity / Claude Code / pi），通过纯 Rust{" "}
+            （Codex / Antigravity / Claude Code / pi / DeepSeek Harness），通过纯 Rust{" "}
             <code className="text-indigo-300 font-mono">ov-bridge</code> 统一接入并自动备份。
           </p>
         </div>

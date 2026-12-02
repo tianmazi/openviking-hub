@@ -79,8 +79,10 @@ pub(crate) fn hook_stdout(event: &str, agent: AgentId, text: &str) -> Option<Str
                 "hookSpecificOutput": { "hookEventName": hook_event_name, "additionalContext": text }
             }).to_string())
         }
-        AgentId::Pi if has_context && event != "pre-invocation" => Some(text.to_string()),
-        AgentId::Pi => None,
+        AgentId::Pi | AgentId::DeepseekHarness if has_context && event != "pre-invocation" => {
+            Some(text.to_string())
+        }
+        AgentId::Pi | AgentId::DeepseekHarness => None,
         _ => Some("{}".to_string()),
     }
 }

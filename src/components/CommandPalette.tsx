@@ -21,7 +21,7 @@ export function CommandPalette({
   const [activeIndex, setActiveIndex] = useState(0);
 
   const actions = [
-    { id: "agents", title: "切换到：本地 Agent 接入（Claude / Codex / pi / Antigravity）", run: () => onSelectTab("agents") },
+    { id: "agents", title: "切换到：本地 Agent 接入（Claude / Codex / pi / Antigravity / DeepSeek Harness）", run: () => onSelectTab("agents") },
     { id: "explorer", title: "切换到：viking:// 记忆浏览器（L0 / L1 / L2 编辑）", run: () => onSelectTab("explorer") },
     { id: "dreaming", title: "切换到：Dreaming 审核台（PR Diff 审批）", run: () => onSelectTab("dreaming") },
     { id: "events", title: "切换到：实时召回/捕获事件流", run: () => onSelectTab("events") },

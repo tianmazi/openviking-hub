@@ -1,5 +1,6 @@
 use super::claude_code::{edit_mcp_server, lock_configs, write_configs, ConfigFile};
 use super::codex::{read_toml, set_mcp_server};
+use super::deepseek_harness::edit_patch_yaml;
 use serde_json::json;
 use std::path::Path;
 
@@ -26,8 +27,10 @@ pub fn inject_wsl_home(
 
     let claude = ConfigFile::read(wsl_home.join(".claude.json"))?;
     let codex = ConfigFile::read(wsl_home.join(".codex/config.toml"))?;
+    let dsh = ConfigFile::read(wsl_home.join(".dsh/cordis.patch.yml"))?;
     let claude_content;
     let codex_content;
+    let dsh_content;
     let mut updated_targets = Vec::new();
     let mut edits = Vec::new();
 
@@ -46,6 +49,11 @@ pub fn inject_wsl_home(
         codex_content = doc.to_string().replace("\r\n", "\n");
         edits.push((&codex, Some(codex_content.as_str())));
         updated_targets.push("Codex CLI (WSL)".to_string());
+    }
+    if dsh.original.is_some() || wsl_home.join(".dsh").is_dir() {
+        dsh_content = edit_patch_yaml(&dsh, Some(&bridge))?;
+        edits.push((&dsh, dsh_content.as_deref()));
+        updated_targets.push("DeepSeek Harness (WSL)".to_string());
     }
 
     write_configs(&backup_ns, &edits)?;
@@ -100,11 +108,12 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::create_dir_all(dir.path().join(".claude")).unwrap();
         fs::create_dir_all(dir.path().join(".codex")).unwrap();
+        fs::create_dir_all(dir.path().join(".dsh")).unwrap();
         let claude_path = dir.path().join(".claude.json");
         fs::write(&claude_path, "{\"mcpServers\": {\"other\": {\"command\": \"other\"}}}\r\n").unwrap();
         let updated =
             inject_wsl_home("Ubuntu", dir.path(), "/usr/local/bin/ov-bridge").unwrap();
-        assert_eq!(updated.len(), 2);
+        assert_eq!(updated.len(), 3);
 
         let claude_content = fs::read_to_string(claude_path).unwrap();
         assert!(!claude_content.contains("\r\n"));
@@ -116,6 +125,12 @@ mod tests {
             fs::read_to_string(dir.path().join(".codex").join("config.toml")).unwrap();
         assert!(!codex_content.contains("\r\n"));
         assert!(codex_content.contains("[mcp_servers.openviking]"));
+
+        let dsh_content =
+            fs::read_to_string(dir.path().join(".dsh").join("cordis.patch.yml")).unwrap();
+        assert!(!dsh_content.contains("\r\n"));
+        assert!(dsh_content.contains("id: openviking-mcp"));
+        assert!(dsh_content.contains("command: \"/usr/local/bin/ov-bridge\""));
     }
 
     #[test]

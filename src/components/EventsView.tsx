@@ -27,6 +27,7 @@ const AGENT_FILTERS = [
   { id: "codex", label: "Codex" },
   { id: "pi", label: "pi" },
   { id: "antigravity", label: "Antigravity" },
+  { id: "deepseek-harness", label: "DeepSeek Harness" },
 ];
 
 const REASON_META: Record<string, { label: string; cls: string }> = {

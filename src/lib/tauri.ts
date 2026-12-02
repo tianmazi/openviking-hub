@@ -94,6 +94,7 @@ let previewPolicy: PolicyConfig = {
       codex: { default_recall_layer: "l0", max_recall_tokens: 2000 },
       pi: { default_recall_layer: "l1", max_recall_tokens: 3000 },
       antigravity: { default_recall_layer: "l1", max_recall_tokens: 4000 },
+      "deepseek-harness": { default_recall_layer: "l1", max_recall_tokens: 3000 },
     },
   },
   lifecycle: {
@@ -301,6 +302,20 @@ export const api = {
         config_path: "~/.gemini/config/mcp_config.json + ~/.gemini/config/hooks.json",
         warning:
           "Antigravity 2.0 桌面端与 CLI 共享全局配置。注入后请在桌面端 Customizations → Installed → MCP Servers 点击 Refresh 或重启应用生效。",
+        legacy_memory_files: [],
+      },
+      {
+        id: "deepseek-harness",
+        agent_id: "deepseek-harness",
+        name: "DeepSeek Harness (dsh)",
+        integration_mode: "MCP + Global Instructions (cordis.patch.yml + AGENTS.md)",
+        installed: true,
+        connected: false,
+        detected_surfaces: ["Desktop App", "CLI"],
+        binary_path: "/usr/local/bin/dsh",
+        config_path: "~/.dsh/cordis.patch.yml",
+        warning:
+          "接入后将向全局 $DSH_HOME/cordis.patch.yml 注入 @deepseek-ai/dsh-mcp-client（stdio）并写入全局 AGENTS.md 记忆协议，不覆盖 Settings 已有 MCP 与 Magpie 配置。",
         legacy_memory_files: [],
       },
     ];

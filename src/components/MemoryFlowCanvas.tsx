@@ -10,10 +10,11 @@ interface MemoryFlowCanvasProps {
 }
 
 const AGENT_NODES: Array<{ id: AgentId; label: string; y: number }> = [
-  { id: "claude-code", label: "Claude Code", y: 34 },
-  { id: "codex", label: "Codex", y: 84 },
-  { id: "pi", label: "pi Agent", y: 134 },
-  { id: "antigravity", label: "Antigravity", y: 184 },
+  { id: "claude-code", label: "Claude Code", y: 28 },
+  { id: "codex", label: "Codex", y: 76 },
+  { id: "pi", label: "pi Agent", y: 124 },
+  { id: "antigravity", label: "Antigravity", y: 172 },
+  { id: "deepseek-harness", label: "DeepSeek (dsh)", y: 220 },
 ];
 
 export function MemoryFlowCanvas({
@@ -60,9 +61,9 @@ export function MemoryFlowCanvas({
   const connectedSet = new Set(agents.filter((a) => a.connected).map((a) => a.agent_id));
 
   const hubX = 340;
-  const hubY = 109;
+  const hubY = 124;
   const rightX = 610;
-  const rightY = 109;
+  const rightY = 124;
 
   return (
     <div className="shrink-0 rounded-xl bg-surface-1 border border-border-subtle p-4 space-y-3 overflow-hidden">
@@ -108,9 +109,9 @@ export function MemoryFlowCanvas({
       </div>
 
       {/* Hub-and-Spoke SVG Animated Beam Canvas */}
-      <div className="relative w-full h-[218px] bg-surface-0/70 rounded-lg border border-border-subtle overflow-hidden">
+      <div className="relative w-full h-[248px] bg-surface-0/70 rounded-lg border border-border-subtle overflow-hidden">
         <svg
-          viewBox="0 0 680 218"
+          viewBox="0 0 680 248"
           className="w-full h-full"
           aria-hidden="true"
           preserveAspectRatio="xMidYMid meet"

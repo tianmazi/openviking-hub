@@ -1,4 +1,4 @@
-export type AgentId = "claude-code" | "codex" | "pi" | "antigravity";
+export type AgentId = "claude-code" | "codex" | "pi" | "antigravity" | "deepseek-harness";
 export type ContextLayer = "l0" | "l1" | "l2";
 export type VisibilityScope = "shared" | "private";
 export type ReflectorMode = "deterministic" | "local_cli" | "openai_compatible";

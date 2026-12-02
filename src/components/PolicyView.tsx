@@ -21,6 +21,7 @@ const AGENT_LABELS: Record<AgentId, string> = {
   codex: "Codex (Desktop + CLI)",
   pi: "pi Coding Agent",
   antigravity: "Antigravity (反重力)",
+  "deepseek-harness": "DeepSeek Harness (dsh)",
 };
 
 const CATEGORIES: Array<{ id: MemoryCategory; label: string }> = [
