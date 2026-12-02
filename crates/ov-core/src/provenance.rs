@@ -18,6 +18,14 @@ pub struct MemoryProvenance {
     pub event_time: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
     pub evidence_uris: Vec<String>,
 }
 
@@ -36,6 +44,10 @@ impl MemoryProvenance {
             superseded_by: None,
             event_time: None,
             expires_at: None,
+            project: None,
+            machine: None,
+            os: None,
+            env: None,
             evidence_uris: Vec::new(),
         }
     }
@@ -81,6 +93,7 @@ pub(crate) fn split_frontmatter(raw: &str) -> (Option<&str>, &str) {
 
 fn parse_provenance(yaml_block: &str) -> Option<MemoryProvenance> {
     let mut prov = MemoryProvenance::new("unknown", "shared", false, 0.5);
+    prov.created_at.clear();
     let mut found_any = false;
     let mut in_evidence_list = false;
 
@@ -160,6 +173,18 @@ fn parse_provenance(yaml_block: &str) -> Option<MemoryProvenance> {
                 }
                 found_any = true;
             }
+            "project" | "machine" | "os" | "env" => {
+                if let Some(value) = scope_value(&val) {
+                    let field = match key.as_str() {
+                        "project" => &mut prov.project,
+                        "machine" => &mut prov.machine,
+                        "os" => &mut prov.os,
+                        _ => &mut prov.env,
+                    };
+                    *field = Some(value.to_owned());
+                    found_any = true;
+                }
+            }
             "evidence_uris" => {
                 found_any = true;
                 if val.is_empty() {
@@ -178,6 +203,11 @@ fn parse_provenance(yaml_block: &str) -> Option<MemoryProvenance> {
     }
 
     found_any.then_some(prov)
+}
+
+fn scope_value(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty() && !value.eq_ignore_ascii_case("any")).then_some(value)
 }
 
 /// Update provenance while preserving original authorship and user frontmatter.
@@ -207,6 +237,9 @@ pub(crate) fn render_frontmatter(yaml: Option<&str>, body: &str, next: &MemoryPr
         }
         merged.evidence_uris = set.into_iter().collect();
     }
+    if merged.created_at.is_empty() {
+        merged.created_at = merged.updated_at.clone();
+    }
 
     let mut out = String::new();
     out.push_str("---\n");
@@ -226,6 +259,16 @@ pub(crate) fn render_frontmatter(yaml: Option<&str>, body: &str, next: &MemoryPr
     }
     if let Some(ref expires_at) = merged.expires_at {
         out.push_str(&format!("expires_at: {}\n", yaml_scalar(expires_at)));
+    }
+    for (key, value) in [
+        ("project", &merged.project),
+        ("machine", &merged.machine),
+        ("os", &merged.os),
+        ("env", &merged.env),
+    ] {
+        if let Some(value) = value.as_deref().and_then(scope_value) {
+            out.push_str(&format!("{key}: {}\n", yaml_scalar(value)));
+        }
     }
     if merged.evidence_uris.is_empty() {
         out.push_str("evidence_uris: []\n");
@@ -257,6 +300,10 @@ pub(crate) fn render_frontmatter(yaml: Option<&str>, body: &str, next: &MemoryPr
                         | "superseded_by"
                         | "event_time"
                         | "expires_at"
+                        | "project"
+                        | "machine"
+                        | "os"
+                        | "env"
                         | "evidence_uris"
                 )
             });
@@ -465,6 +512,35 @@ mod tests {
         assert_eq!(parsed.created_at, p1.created_at);
         assert_eq!(parsed.evidence_uris.len(), 2);
         assert_eq!(body.trim(), "# Rule\nUse Rust.");
+    }
+
+    #[test]
+    fn test_scope_frontmatter_roundtrip_without_duplicate_keys() {
+        let raw = "---\n'project': old\nmachine: old\nos: old\nenv: old\ntitle: Keep me\n---\nBody";
+        let mut next = MemoryProvenance::new("codex", "shared", false, 0.85);
+        next.project = Some("workspace".into());
+        next.machine = Some("Work Station".into());
+        next.os = Some("linux".into());
+        next.env = Some("prod".into());
+
+        let rendered = render_with_provenance(raw, &next);
+        let (parsed, body) = parse_frontmatter(&rendered);
+        assert_eq!(parsed.unwrap(), next);
+        assert_eq!(body, "Body");
+        assert!(rendered.contains("\ntitle: Keep me\n"));
+        let rerendered = stamp_expired(&rendered);
+        for key in ["project", "machine", "os", "env"] {
+            assert_eq!(rerendered.matches(&format!("\n{key}:")).count(), 1);
+        }
+        assert!(!rerendered.contains("'project':"));
+
+        let raw = "---\nstatus: active\nproject: ANY\nmachine: ' '\nos: any\nenv:\n---\nBody";
+        let parsed = parse_frontmatter(raw).0.unwrap();
+        assert_eq!((parsed.project, parsed.machine, parsed.os, parsed.env), (None, None, None, None));
+        next.project = Some(" any ".into());
+        next.machine = Some(" ".into());
+        let rendered = render_with_provenance(raw, &next);
+        assert!(!rendered.contains("\nproject:") && !rendered.contains("\nmachine:"));
     }
 
     #[test]

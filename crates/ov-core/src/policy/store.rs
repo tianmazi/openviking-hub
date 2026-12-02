@@ -1,6 +1,6 @@
 use crate::fs_util::atomic_write;
 use crate::platform::PlatformPaths;
-use crate::policy::model::PolicyConfig;
+use crate::policy::model::{default_cross_project_penalty, PolicyConfig};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -46,6 +46,12 @@ impl PolicyStore {
         } else {
             cfg.budget.min_recall_score = cfg.budget.min_recall_score.clamp(0.0, 1.0);
         }
+        let penalty = cfg.budget.cross_project_penalty;
+        cfg.budget.cross_project_penalty = if penalty.is_finite() {
+            penalty.clamp(0.0, 1.0)
+        } else {
+            default_cross_project_penalty()
+        };
     }
 
     pub fn save(cfg: &PolicyConfig) -> Result<PathBuf, PolicyStoreError> {
@@ -78,6 +84,12 @@ impl PolicyStore {
         if !score.is_finite() || !(0.0..=1.0).contains(&score) {
             return Err(PolicyStoreError::Validation(
                 "budget.min_recall_score must be finite and between 0.0 and 1.0".into(),
+            ));
+        }
+        let penalty = cfg.budget.cross_project_penalty;
+        if !penalty.is_finite() || !(0.0..=1.0).contains(&penalty) {
+            return Err(PolicyStoreError::Validation(
+                "budget.cross_project_penalty must be finite and between 0.0 and 1.0".into(),
             ));
         }
         if !cfg.lifecycle.archival.archive_uri.starts_with("viking://") {
@@ -170,5 +182,32 @@ mod tests {
         let mut cfg = PolicyConfig::default();
         cfg.lifecycle.dreaming.cron = "not a cron".to_string();
         assert!(PolicyStore::validate(&cfg).is_err());
+    }
+
+    #[test]
+    fn test_cross_project_penalty_validation_and_legacy_normalization() {
+        let mut cfg = PolicyConfig::default();
+        for (invalid, expected) in [(-0.1, 0.0), (1.1, 1.0), (f32::NAN, 0.25), (f32::INFINITY, 0.25)] {
+            cfg.budget.cross_project_penalty = invalid;
+            let error = PolicyStore::validate(&cfg).unwrap_err();
+            assert!(error.to_string().contains("budget.cross_project_penalty"));
+            PolicyStore::normalize_legacy(&mut cfg);
+            assert_eq!(cfg.budget.cross_project_penalty, expected);
+            assert!(PolicyStore::validate(&cfg).is_ok());
+        }
+    }
+
+    #[test]
+    fn test_archival_defaults_keep_explicit_zero() {
+        let cfg: PolicyConfig = toml::from_str("[lifecycle.archival]\nenabled = true").unwrap();
+        assert_eq!(cfg.lifecycle.archival.episode_default_ttl_days, 14);
+        assert_eq!(cfg.lifecycle.archival.max_event_bytes, 8192);
+
+        let cfg: PolicyConfig = toml::from_str(
+            "[lifecycle.archival]\nepisode_default_ttl_days = 0\nmax_event_bytes = 0",
+        )
+        .unwrap();
+        assert_eq!(cfg.lifecycle.archival.episode_default_ttl_days, 0);
+        assert_eq!(cfg.lifecycle.archival.max_event_bytes, 0);
     }
 }

@@ -98,6 +98,7 @@ export interface PolicyConfig {
     capture_commit_tokens: number;
     active_profile: string;
     default_visibility: VisibilityScope;
+    machine_label?: string;
   };
   routing: {
     auto_map_git_repo: boolean;
@@ -115,6 +116,8 @@ export interface PolicyConfig {
     max_recall_tokens: number;
     min_recall_score: number;
     max_recall_items: number;
+    scope_isolation_enabled?: boolean;
+    cross_project_penalty?: number;
     category_quotas: Record<MemoryCategory, number>;
     agent_overrides: Partial<Record<AgentId, AgentBudgetOverride>>;
   };
@@ -127,6 +130,7 @@ export interface PolicyConfig {
       archive_uri: string;
       respect_ttl_expiry?: boolean;
       episode_default_ttl_days?: number;
+      max_event_bytes?: number;
     };
     dreaming: {
       enabled: boolean;

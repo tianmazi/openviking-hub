@@ -1,4 +1,4 @@
-use crate::mcp::{find_scopes, is_recall_excluded, render_recall};
+use crate::mcp::{find_scopes, is_recall_excluded, render_recall, RecallContext};
 use chrono::Utc;
 use ov_core::dreaming::db::{DesktopDb, RecallEvent, RecallHitRecord};
 use ov_core::ov_client::OvClient;
@@ -252,8 +252,9 @@ pub(crate) async fn execute_hook(
                 Err(error) => { eprintln!("OpenViking recall: {error}"); return String::new(); }
             };
             candidates.retain(|item| !is_foreign_agent_private_uri(policy, agent, &item.uri));
+            let ctx = RecallContext::from_policy_route(policy, &route, prompt);
             let (text, layer, hits) = render_recall(
-                client, candidates, &budget, &policy.budget.category_quotas,
+                client, candidates, &budget, &ctx, &policy.budget.category_quotas,
                 respect_ttl_expiry, Some(5),
             ).await;
             evt.target_uri = hits.iter().find(|h| h.injected).map(|h| h.memory_uri.clone());

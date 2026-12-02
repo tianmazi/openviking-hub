@@ -57,6 +57,10 @@ const SOURCE_BADGES: Record<string, { label: string; cls: string }> = {
     label: "TTL 到期",
     cls: "bg-orange-500/15 text-orange-300 border border-orange-500/25",
   },
+  oversized_event: {
+    label: "超大事件",
+    cls: "bg-amber-500/15 text-amber-300 border border-amber-500/25",
+  },
   index_demoter: {
     label: "索引瘦身",
     cls: "bg-teal-500/15 text-teal-300 border border-teal-500/25",

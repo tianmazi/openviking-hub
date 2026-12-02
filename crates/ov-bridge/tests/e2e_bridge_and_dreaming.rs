@@ -12,6 +12,7 @@ use ov_core::ov_client::{OvCliConfig, OvClient};
 use ov_core::policy::model::{
     AgentId, ChangeAction, ContextLayer, PolicyConfig, ReflectorMode, ReviewStatus, RiskLevel, VisibilityScope, WorkspaceMapping,
 };
+use ov_core::policy::router::{current_os_label, project_peer, resolve_route};
 use ov_core::provenance::parse_frontmatter;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -44,7 +45,7 @@ struct MockState {
     scoped_searches: Vec<Value>,
     recall_results: Option<Value>,
     l2_reads: Vec<String>,
-    memory_mod_time: Option<&'static str>,
+    memory_mod_time: Option<String>,
     truncated_tree_prefix: Option<&'static str>,
     stalled_scope_prefix: Option<&'static str>,
     long_overview: bool,
@@ -141,7 +142,7 @@ async fn start_mock_openviking_server(state: Arc<Mutex<MockState>>) -> String {
                             .files
                             .keys()
                             .filter(|k| k.starts_with(&prefix))
-                            .map(|k| json!({ "uri": k, "isDir": false, "modTime": guard.memory_mod_time }))
+                            .map(|k| json!({ "uri": k, "isDir": false, "modTime": guard.memory_mod_time.as_deref() }))
                             .collect();
                         json!({ "status": "ok", "result": items })
                     }
@@ -164,7 +165,7 @@ async fn start_mock_openviking_server(state: Arc<Mutex<MockState>>) -> String {
                                         .truncated_tree_prefix
                                         .is_none_or(|p| !k.starts_with(p))
                                 })
-                                .map(|k| json!({ "uri": k, "isDir": false, "modTime": guard.memory_mod_time }))
+                                .map(|k| json!({ "uri": k, "isDir": false, "modTime": guard.memory_mod_time.as_deref() }))
                                 .collect();
                             if let Some(prefix) = guard.truncated_tree_prefix {
                                 items.push(json!({ "uri": prefix.trim_end_matches('/'), "isDir": true }));
@@ -628,7 +629,9 @@ async fn e2e_mcp_remember_category_routing_and_hygiene_gate() {
         assert_eq!(guard.files.len(), 1);
         assert!(uri.starts_with("viking://~/memories/entities/note-"));
         assert!(response.contains(uri.as_str()));
-        assert_eq!(parse_frontmatter(saved).1, LOCAL_PATH);
+        let (prov, body) = parse_frontmatter(saved);
+        assert_eq!(body, LOCAL_PATH);
+        assert_eq!(prov.unwrap().os.as_deref(), Some(current_os_label()));
     }
 
     let rejected = json!({ "name": "remember", "arguments": {
@@ -1735,7 +1738,7 @@ async fn e2e_incremental_scan_retries_read_and_find_failures_then_skips_unchange
     const NOTE: &str = "viking://~/memories/preferences/git.md";
     let state = Arc::new(Mutex::new(MockState {
         files: HashMap::from([(NOTE.into(), "Use Conventional Commits across every repository.".into())]),
-        memory_mod_time: Some("2020-01-01T00:00:00Z"),
+        memory_mod_time: Some("2020-01-01T00:00:00Z".into()),
         merge_score: Some(0.5),
         fail_content_read: true,
         ..Default::default()
@@ -1770,8 +1773,8 @@ async fn e2e_incremental_scan_retries_read_and_find_failures_then_skips_unchange
 
 #[tokio::test]
 async fn e2e_dreaming_expands_truncated_nested_events_and_protects_profile_root() {
-    const OLD_EVENT: &str = "viking://~/memories/events/2026/11/30/old-event.md";
-    const SUMMARY: &str = "viking://~/memories/events/2026/11/30/.abstract.md";
+    const OLD_EVENT: &str = "viking://~/memories/events/2020/11/30/old-event.md";
+    const SUMMARY: &str = "viking://~/memories/events/2020/11/30/.abstract.md";
     const PROFILE: &str = "viking://~/memories/profile.md";
     let state = Arc::new(Mutex::new(MockState {
         files: HashMap::from([
@@ -1779,8 +1782,8 @@ async fn e2e_dreaming_expands_truncated_nested_events_and_protects_profile_root(
             (SUMMARY.into(), "Directory abstract.".into()),
             (PROFILE.into(), r"Local workspace E:/pi_workspace/code_work/tha_dev".into()),
         ]),
-        memory_mod_time: Some("2020-01-01T00:00:00Z"),
-        truncated_tree_prefix: Some("viking://~/memories/events/2026/11/"),
+        memory_mod_time: Some(chrono::Utc::now().to_rfc3339()),
+        truncated_tree_prefix: Some("viking://~/memories/events/2020/11/"),
         ..Default::default()
     }));
     let url = start_mock_openviking_server(state.clone()).await;
@@ -1807,4 +1810,259 @@ async fn e2e_dreaming_expands_truncated_nested_events_and_protects_profile_root(
         staged.iter().all(|c| !(c.target_uri == PROFILE && c.action == ChangeAction::Reclassify)),
         "Singleton root profile.md must not be moved out by Reclassify"
     );
+}
+
+#[tokio::test]
+async fn e2e_dreaming_path_date_ttl_and_oversized_event_archival() {
+    const OLD: &str = "viking://~/memories/events/2020/01/10/old.md";
+    const GIANT_A: &str = "viking://~/memories/events/2026/12/01/giant.md";
+    const GIANT_B: &str = "viking://~/memories/events/2026/11/30/giant.md";
+    const PROFILE_EVENT: &str = "viking://~/memories/events/2026/12/01/profile-sync.md";
+    const LARGE_CASE: &str = "viking://~/memories/cases/events-api.md";
+    let now = chrono::Utc::now().to_rfc3339();
+    let giant = format!("---\nevent_time: {now}\n---\n{}", "长".repeat(3000));
+    let state = Arc::new(Mutex::new(MockState {
+        files: HashMap::from([
+            (OLD.into(), "Old event".into()),
+            (GIANT_A.into(), giant.clone()),
+            (GIANT_B.into(), giant.clone()),
+            (PROFILE_EVENT.into(), giant.clone()),
+            (LARGE_CASE.into(), giant.clone()),
+        ]),
+        memory_mod_time: Some(now),
+        ..Default::default()
+    }));
+    let url = start_mock_openviking_server(state).await;
+    let client = test_client(&url, "event-lifecycle");
+    let db = DesktopDb::open_in_memory().unwrap();
+    let mut policy = PolicyConfig::default();
+    policy.lifecycle.dreaming.dedupe_and_merge = false;
+    policy.lifecycle.dreaming.demote_cold_index = false;
+    policy.lifecycle.dreaming.compile_wiki = false;
+
+    let (run, staged) = run_dreaming(&client, &db, &policy, "event-lifecycle").await.unwrap();
+    assert_eq!(staged.len(), 4);
+    assert!(staged.iter().all(|c| c.target_uri != LARGE_CASE));
+
+    let old_chg = staged.iter().find(|c| c.target_uri == OLD).unwrap();
+    assert_eq!(old_chg.action, ChangeAction::Archive);
+    assert_eq!(old_chg.destination_uri.as_deref(), Some("viking://~/archive/expired-old.md"));
+    let old_ev: Value = serde_json::from_str(&old_chg.evidence_json).unwrap();
+    assert_eq!(old_ev["source"], "ttl_expired");
+
+    let mut giant_dests = std::collections::HashSet::new();
+    for (uri, suffix) in [
+        (GIANT_A, "-giant.md"),
+        (GIANT_B, "-giant.md"),
+        (PROFILE_EVENT, "-profile-sync.md"),
+    ] {
+        let change = staged.iter().find(|c| c.target_uri == uri).unwrap();
+        assert_eq!(change.action, ChangeAction::Archive);
+        assert_eq!(change.risk_level, RiskLevel::Low);
+        assert_eq!(change.status, ReviewStatus::Pending);
+        let dest = change.destination_uri.as_deref().unwrap();
+        assert!(dest.starts_with("viking://~/archive/oversized-") && dest.ends_with(suffix));
+        giant_dests.insert(dest.to_owned());
+        let evidence: Value = serde_json::from_str(&change.evidence_json).unwrap();
+        assert_eq!(evidence["source"], "oversized_event");
+        assert_eq!(evidence["bytes"], giant.len());
+        assert_eq!(evidence["max_event_bytes"], 8192);
+        assert_eq!(change.before_content.as_deref(), Some(giant.as_str()));
+        let after = parse_frontmatter(change.after_content.as_deref().unwrap()).0.unwrap();
+        assert_eq!(after.status, "expired");
+    }
+    assert_eq!(giant_dests.len(), 3, "Same-filename oversized events must get unique archive URIs");
+    let counts: Value = serde_json::from_str(&run.summary_json).unwrap();
+    assert_eq!(counts["archive"], 4);
+    assert_eq!(counts["ttl_expired"], 1);
+    assert_eq!(counts["oversized_event"], 3);
+}
+
+#[tokio::test]
+async fn e2e_dreaming_skips_merge_across_incompatible_scopes() {
+    const GLOBAL: &str = "viking://~/memories/entities/deploy-global.md";
+    const LOCAL_A: &str = "viking://~/memories/entities/deploy-local-a.md";
+    const LOCAL_B: &str = "viking://~/memories/entities/deploy-local-b.md";
+    let state = Arc::new(Mutex::new(MockState {
+        files: HashMap::from([
+            (GLOBAL.into(), "Standard deployment checklist for backend services.".into()),
+            (LOCAL_A.into(), "---\nos: windows\nmachine: dev-pc\n---\nLocal deployment checklist for backend services.".into()),
+            (LOCAL_B.into(), "---\nos: WINDOWS\nmachine: DEV-PC\n---\nLocal deployment checklist for backend services v2.".into()),
+        ]),
+        recall_results: Some(json!([
+            {"uri": GLOBAL, "score": 0.95},
+            {"uri": LOCAL_A, "score": 0.95},
+            {"uri": LOCAL_B, "score": 0.95},
+        ])),
+        ..Default::default()
+    }));
+    let url = start_mock_openviking_server(state).await;
+    let client = test_client(&url, "scope-merge");
+    let db = DesktopDb::open_in_memory().unwrap();
+    let mut policy = PolicyConfig::default();
+    policy.lifecycle.archival.enabled = false;
+    policy.lifecycle.dreaming.demote_cold_index = false;
+    policy.lifecycle.dreaming.compile_wiki = false;
+    policy.lifecycle.dreaming.reclassify_misplaced = false;
+
+    let (_, staged) = run_dreaming(&client, &db, &policy, "scope-merge").await.unwrap();
+    let merges: Vec<_> = staged.iter().filter(|c| c.action == ChangeAction::Merge).collect();
+    assert_eq!(merges.len(), 1, "Only same-scope notes should merge");
+    assert_ne!(merges[0].target_uri, GLOBAL);
+    assert!(!merges[0].evidence_json.contains(GLOBAL));
+}
+
+#[tokio::test]
+async fn e2e_recall_scope_isolation_machine_project_demotion_and_env() {
+    const WRONG_OS: &str = "viking://~/memories/entities/wrong-os.md";
+    const WRONG_MACHINE: &str = "viking://~/memories/entities/wrong-machine.md";
+    const WRONG_DETAIL: &str = "viking://~/memories/entities/wrong-detail.md";
+    const L2_CROSS_DROPPED: &str = "viking://~/memories/entities/l2-cross-dropped.md";
+    const IN_PROJECT: &str = "viking://~/memories/entities/in-project.md";
+    const CROSS_KEPT: &str = "viking://~/memories/entities/cross-kept.md";
+    const CROSS_DROPPED: &str = "viking://~/memories/entities/cross-dropped.md";
+    const FAT: &str = "viking://~/memories/entities/fat.md";
+    let other_os = if current_os_label() == "macos" { "windows" } else { "macos" };
+    let workspace = tempdir().unwrap();
+    std::fs::write(workspace.path().join("RESOURCE_POLICY.md"), "resource_uri: viking://~/resources/projects/this-proj/").unwrap();
+    let scoped_snippet = format!(
+        "---\nnotes: {}\nproject: THIS-PROJ\nenv: prod\n---\nProduction runbook",
+        "x".repeat(650)
+    );
+    let state = Arc::new(Mutex::new(MockState {
+        recall_results: Some(json!([
+            {"uri": WRONG_OS, "score": 0.99},
+            {"uri": WRONG_OS, "score": 0.70, "os": other_os},
+            {"uri": WRONG_MACHINE, "score": 0.98, "metadata": {"machine": "other-machine"}},
+            {"uri": WRONG_DETAIL, "score": 0.95},
+            {"uri": L2_CROSS_DROPPED, "score": 0.74, "snippet": "Abstract without frontmatter"},
+            {"uri": CROSS_KEPT, "score": 0.90, "project": "other-proj"},
+            {"uri": IN_PROJECT, "score": 0.78, "snippet": scoped_snippet,
+             "metadata": {"machine": "WORKSTATION", "os": current_os_label()}},
+            {"uri": CROSS_DROPPED, "score": 0.75, "project": "other-proj"},
+            {"uri": FAT, "score": 0.72, "env": "fat"},
+        ])),
+        files: HashMap::from([
+            (WRONG_DETAIL.into(), format!("---\nos: {other_os}\n---\nForeign detail")),
+            (L2_CROSS_DROPPED.into(), "---\nproject: other-proj\n---\nOther project runbook".into()),
+            (IN_PROJECT.into(), "Production detail".into()),
+        ]),
+        ..Default::default()
+    }));
+    let url = start_mock_openviking_server(state).await;
+    let client = test_client(&url, "recall-scope");
+    let db = DesktopDb::open_in_memory().unwrap();
+    let mut policy = PolicyConfig::default();
+    policy.global.machine_label = " workstation ".into();
+    policy.budget.agent_overrides.clear();
+    policy.budget.default_recall_layer = ContextLayer::L2;
+    let query = "How do I deploy to production?";
+    let params = json!({"name": "recall", "arguments": {"query": query}});
+    let payload = json!({"prompt": query, "cwd": workspace.path()});
+    let text = mcp::call_tool_in_workspace(AgentId::Codex, &params, &policy, &client, Some(&db), workspace.path()).await.unwrap();
+    for output in [
+        text,
+        hook::execute_hook("user-prompt-submit", AgentId::Codex, &payload, &policy, &client, Some(&db)).await,
+        hook::execute_hook("pre-invocation", AgentId::Antigravity, &payload, &policy, &client, Some(&db)).await,
+    ] {
+        assert!(output.find(IN_PROJECT).unwrap() < output.find(CROSS_KEPT).unwrap());
+        assert!(output.contains("[env: prod]") && output.contains("[project: THIS-PROJ]"));
+        assert!(output.contains("score 0.65") && output.contains("Production detail"));
+        for dropped in [WRONG_OS, WRONG_MACHINE, WRONG_DETAIL, L2_CROSS_DROPPED, CROSS_DROPPED, FAT] {
+            assert!(!output.contains(dropped), "{dropped}");
+        }
+    }
+    let events = db.list_events_for_profile(&client.profile_key(), None, 10).unwrap();
+    assert_eq!(events.len(), 3);
+    for event in events {
+        assert_eq!(event.target_uri.as_deref(), Some(IN_PROJECT));
+        let hits = db.list_recall_hits_for_event(&event.id).unwrap();
+        for (uri, reason) in [
+            (WRONG_OS, "wrong_machine"), (WRONG_MACHINE, "wrong_machine"),
+            (WRONG_DETAIL, "wrong_machine"), (L2_CROSS_DROPPED, "cross_project_demoted"),
+            (CROSS_DROPPED, "cross_project_demoted"), (FAT, "cross_env_demoted"),
+        ] {
+            assert_eq!(hits.iter().filter(|h| h.memory_uri == uri && h.reason == reason && !h.injected).count(), 1);
+        }
+        let cross = hits.iter().find(|h| h.memory_uri == CROSS_KEPT).unwrap();
+        assert!(cross.injected && (cross.score - 0.65).abs() < 1e-9);
+    }
+    // Default L0 recall must also hydrate L2 scope metadata before ranking/filtering.
+    policy.budget.default_recall_layer = ContextLayer::L0;
+    let l0_text = mcp::call_tool_in_workspace(AgentId::Codex, &params, &policy, &client, None, workspace.path()).await.unwrap();
+    assert!(l0_text.contains(IN_PROJECT) && l0_text.contains(CROSS_KEPT));
+    assert!(!l0_text.contains(WRONG_DETAIL) && !l0_text.contains(L2_CROSS_DROPPED));
+    policy.budget.default_recall_layer = ContextLayer::L2;
+    let comparison = json!({"prompt": "Compare FAT vs prod", "cwd": workspace.path()});
+    let text = hook::execute_hook("user-prompt-submit", AgentId::Codex, &comparison, &policy, &client, None).await;
+    assert!(text.contains(FAT) && text.contains("[env: fat]"));
+    policy.budget.scope_isolation_enabled = false;
+    let text = hook::execute_hook("user-prompt-submit", AgentId::Codex, &payload, &policy, &client, None).await;
+    assert!(text.contains(WRONG_OS) && text.contains(WRONG_MACHINE));
+}
+
+#[tokio::test]
+async fn e2e_mcp_remember_stamps_project_env_and_machine_metadata() {
+    const RESOURCE: &str = "viking://~/resources/projects/workspace/";
+    let workspace = tempdir().unwrap();
+    let nested = workspace.path().join("repo/src");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(workspace.path().join("RESOURCE_POLICY.md"), format!("resource_uri: {RESOURCE}")).unwrap();
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let url = start_mock_openviking_server(state.clone()).await;
+    let client = test_client(&url, "remember-scope");
+    let mut policy = PolicyConfig::default();
+    policy.global.machine_label = " workstation ".into();
+
+    let params = json!({"name": "remember", "arguments": {
+        "content": "---\nproject: old\nenv: old\nos: old\nmachine: old\n---\nDeployment note",
+        "env": "prod", "machine_local": true
+    }});
+    let result = mcp::call_tool_in_workspace(AgentId::Codex, &params, &policy, &client, None, &nested).await.unwrap();
+    let result: Value = serde_json::from_str(&result).unwrap();
+    let uri = result["uri"].as_str().unwrap();
+    assert!(uri.starts_with(RESOURCE));
+    {
+        let guard = state.lock().unwrap();
+        let saved = &guard.files[uri];
+        let (prov, body) = parse_frontmatter(saved);
+        let prov = prov.unwrap();
+        assert_eq!(body, "Deployment note");
+        assert_eq!(prov.project.as_deref(), Some("workspace"));
+        assert_eq!(prov.env.as_deref(), Some("prod"));
+        assert_eq!(prov.os.as_deref(), Some(current_os_label()));
+        assert_eq!(prov.machine.as_deref(), Some("workstation"));
+        for key in ["project", "env", "os", "machine"] {
+            assert_eq!(saved.matches(&format!("\n{key}:")).count(), 1);
+        }
+    }
+
+    for (category, project, expected) in [
+        ("preferences", None, None),
+        ("entities", Some("override"), Some("override")),
+    ] {
+        let params = json!({"name": "remember", "arguments": {
+            "category": category, "content": "Shared note", "project": project, "env": "any"
+        }});
+        let result = mcp::call_tool_in_workspace(AgentId::Codex, &params, &policy, &client, None, &nested).await.unwrap();
+        let result: Value = serde_json::from_str(&result).unwrap();
+        let guard = state.lock().unwrap();
+        let saved = &guard.files[result["uri"].as_str().unwrap()];
+        let prov = parse_frontmatter(saved).0.unwrap();
+        assert_eq!(prov.project.as_deref(), expected);
+        assert_eq!((prov.env, prov.os, prov.machine), (None, None, None));
+    }
+
+    let invalid = json!({"name": "remember", "arguments": {"content": "note", "env": "unknown"}});
+    let error = mcp::call_tool_in_workspace(AgentId::Codex, &invalid, &policy, &client, None, &nested).await.unwrap_err();
+    assert!(error.contains("Invalid env"));
+
+    let params = json!({"name": "recall", "arguments": {"query": "Deployment note"}});
+    mcp::call_tool_in_workspace(AgentId::Codex, &params, &policy, &client, None, &nested).await.unwrap();
+    let peer = project_peer(&resolve_route(&policy, workspace.path())).unwrap();
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.writes, 3);
+    assert!(guard.scoped_searches.iter().any(|request| request["target_uri"] == RESOURCE));
+    let peer_uri = format!("viking://~/peers/{peer}/memories/");
+    assert!(guard.scoped_searches.iter().any(|request| request["target_uri"] == peer_uri));
 }

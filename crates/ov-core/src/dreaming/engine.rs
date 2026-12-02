@@ -9,7 +9,8 @@ use crate::policy::model::{
     ReflectorMode, ReviewStatus, RiskLevel,
 };
 use crate::policy::router::{
-    detect_local_path_signals, is_protected_rule_path, user_memory_category, USER_MEMORIES_URI,
+    detect_local_path_signals, event_path_date_timestamp, is_protected_rule_path,
+    user_memory_category, USER_MEMORIES_URI,
 };
 use crate::provenance::{
     has_index_priority_high, is_expired, is_superseded, is_write_gate_verified, parse_frontmatter,
@@ -83,6 +84,7 @@ pub async fn run_dreaming(
         "archive": 0,
         "reclassify": 0,
         "ttl_expired": 0,
+        "oversized_event": 0,
         "transcript_verify": 0,
         "wiki_compile": 0,
         "incremental": policy.lifecycle.dreaming.incremental_mode
@@ -212,12 +214,15 @@ pub async fn run_dreaming(
                         && matches!(c, MemoryCategory::Preferences | MemoryCategory::Profile)
                 });
             let can_check_ttl = archival.enabled && archival.respect_ttl_expiry;
+            let can_archive_oversized = archival.enabled
+                && archival.max_event_bytes > 0
+                && exact_mem_cat == Some(MemoryCategory::Events);
             let can_promote = dreaming.promote_hot_notes && hit_count >= 5 && agents.len() >= 2;
             let can_archive_cold = archival.enabled && hit_count < archival.min_hit_count
                 && ((hit_count > 0 && last_hit < stale_cutoff)
                     || (hit_count == 0 && mod_time_ts.is_some_and(|ts| ts < stale_cutoff)));
             if !(can_check_ttl || dreaming.demote_cold_index || can_promote || can_archive_cold
-                || can_verify || can_merge || can_reclassify)
+                || can_verify || can_merge || can_reclassify || can_archive_oversized)
             {
                 continue;
             }
@@ -239,16 +244,20 @@ pub async fn run_dreaming(
                         || explicit_expiry_ts.is_some_and(|ts| ts <= now);
                     let episode_ttl_expired = !explicit_expired
                         && explicit_expiry_ts.is_none()
-                        && category == MemoryCategory::Events
+                        && exact_mem_cat == Some(MemoryCategory::Events)
                         && policy.lifecycle.archival.episode_default_ttl_days > 0
                         && {
-                            let ttl_cutoff = now
-                                - (policy.lifecycle.archival.episode_default_ttl_days as i64
-                                    * 86_400);
+                            let ttl_cutoff = now - i64::from(archival.episode_default_ttl_days) * 86_400;
+                            let timestamp = |ts: &str| {
+                                DateTime::parse_from_rfc3339(ts).ok().map(|dt| dt.timestamp())
+                            };
                             let event_ts = provenance.as_ref()
-                                .map(|p| p.event_time.as_deref().unwrap_or(&p.created_at))
-                                .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
-                                .map(|dt| dt.timestamp())
+                                .and_then(|p| p.event_time.as_deref())
+                                .and_then(timestamp)
+                                .or_else(|| event_path_date_timestamp(uri))
+                                .or_else(|| {
+                                    provenance.as_ref().and_then(|p| timestamp(&p.created_at))
+                                })
                                 .or(mod_time_ts);
                             event_ts.is_some_and(|ts| ts < ttl_cutoff)
                         };
@@ -303,6 +312,52 @@ pub async fn run_dreaming(
                         continue;
                     }
                 }
+            }
+
+            // Archive large event logs before other analyzers stage changes for them.
+            if let Some(raw) = cached_content.as_ref().filter(|raw| {
+                can_archive_oversized
+                    && raw.len() > archival.max_event_bytes
+                    && !is_superseded(raw)
+                    && !is_expired(raw, now)
+            }) {
+                let file_name = uri.rsplit('/').next().unwrap_or("memory.md");
+                let short_id = &sha256_hex(uri)[..8];
+                let change = PendingMemoryChange {
+                    id: format!("chg-{}", Uuid::new_v4().simple()),
+                    run_id: run_id.clone(),
+                    snapshot_id: None,
+                    created_at: now,
+                    action: ChangeAction::Archive,
+                    risk_level: RiskLevel::Low,
+                    target_uri: uri.to_string(),
+                    destination_uri: Some(format!(
+                        "{}/oversized-{short_id}-{file_name}",
+                        archival.archive_uri.trim_end_matches('/')
+                    )),
+                    category,
+                    base_hash: Some(sha256_hex(raw)),
+                    before_content: Some(raw.clone()),
+                    after_content: Some(stamp_expired(raw)),
+                    rationale: format!(
+                        "事件日志体积达 {} 字节（超过上限 {} 字节），建议归档以防撑爆召回上下文。",
+                        raw.len(),
+                        archival.max_event_bytes
+                    ),
+                    evidence_json: json!({
+                        "source": "oversized_event",
+                        "bytes": raw.len(),
+                        "max_event_bytes": archival.max_event_bytes,
+                    })
+                    .to_string(),
+                    status: ReviewStatus::Pending,
+                };
+                db.insert_pending_change_for_profile(&profile_key, &change)?;
+                staged.push(change);
+                counts["archive"] = json!(counts["archive"].as_u64().unwrap_or(0) + 1);
+                counts["oversized_event"] =
+                    json!(counts["oversized_event"].as_u64().unwrap_or(0) + 1);
+                continue;
             }
 
             // Propose moving machine-specific notes out of global preferences and profile.
@@ -526,12 +581,7 @@ pub async fn run_dreaming(
                         {
                             Ok(Some(res)) => {
                                 transcript_verify_succeeded += 1;
-                                let mut prov = MemoryProvenance::new(
-                                    "dreaming",
-                                    "shared",
-                                    false,
-                                    res.confidence,
-                                );
+                                let mut prov = revised_provenance(content, res.confidence);
                                 prov.updated_by =
                                     format!("dreaming:transcript_verify:{}", res.engine_label);
                                 prov.evidence_uris = vec![uri.to_string()];
@@ -617,6 +667,9 @@ pub async fn run_dreaming(
                                 else {
                                     continue;
                                 };
+                                if !scopes_compatible(&content, &other_content) {
+                                    continue;
+                                }
 
                                 let (frontmatter, primary_body) = split_frontmatter(&content);
                                 let (_, peer_body) = split_frontmatter(&other_content);
@@ -649,12 +702,7 @@ pub async fn run_dreaming(
                                     };
 
                                 // Staged proposals remain verified=false until human approval or independent evidence.
-                                let mut prov = MemoryProvenance::new(
-                                    "dreaming",
-                                    "shared",
-                                    false,
-                                    rel_conf,
-                                );
+                                let mut prov = revised_provenance(&content, rel_conf);
                                 prov.updated_by = format!("dreaming:{}", reflector_label);
                                 prov.evidence_uris = vec![uri.to_string(), other_uri.clone()];
                                 let merged_with_prov =
@@ -1376,6 +1424,40 @@ async fn rollback_change(
         }
     };
     result.map_err(|e| e.to_string())
+}
+
+fn opt_eq_ci(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+        _ => false,
+    }
+}
+
+fn scopes_compatible(a: &str, b: &str) -> bool {
+    let (ap, am, ao, ae) = parse_frontmatter(a)
+        .0
+        .map(|p| (p.project, p.machine, p.os, p.env))
+        .unwrap_or_default();
+    let (bp, bm, bo, be) = parse_frontmatter(b)
+        .0
+        .map(|p| (p.project, p.machine, p.os, p.env))
+        .unwrap_or_default();
+    opt_eq_ci(ap.as_deref(), bp.as_deref())
+        && opt_eq_ci(am.as_deref(), bm.as_deref())
+        && opt_eq_ci(ao.as_deref(), bo.as_deref())
+        && opt_eq_ci(ae.as_deref(), be.as_deref())
+}
+
+fn revised_provenance(raw: &str, confidence: f32) -> MemoryProvenance {
+    let mut next = MemoryProvenance::new("dreaming", "shared", false, confidence);
+    if let (Some(existing), _) = parse_frontmatter(raw) {
+        next.project = existing.project;
+        next.machine = existing.machine;
+        next.os = existing.os;
+        next.env = existing.env;
+    }
+    next
 }
 
 async fn read_text(client: &OvClient, uri: &str) -> Result<String, OvClientError> {

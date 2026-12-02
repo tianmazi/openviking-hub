@@ -7,6 +7,81 @@ use std::path::Path;
 
 pub const USER_MEMORIES_URI: &str = "viking://~/memories/";
 
+pub fn current_os_label() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+/// Read a dated event directory as midnight UTC.
+pub fn event_path_date_timestamp(uri: &str) -> Option<i64> {
+    uri.match_indices("/events/").find_map(|(index, prefix)| {
+        let mut parts = uri[index + prefix.len()..].splitn(4, '/');
+        let (year, month, day) = (parts.next()?, parts.next()?, parts.next()?);
+        if parts.next()?.is_empty()
+            || [(year, 4), (month, 2), (day, 2)]
+                .into_iter()
+                .any(|(part, len)| part.len() != len || !part.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
+        Some(
+            chrono::NaiveDate::from_ymd_opt(year.parse().ok()?, month.parse().ok()?, day.parse().ok()?)?
+                .and_hms_opt(0, 0, 0)?
+                .and_utc()
+                .timestamp(),
+        )
+    })
+}
+
+/// Detect explicit environment names in recall queries.
+pub fn detect_query_env(text: &str) -> Option<&'static str> {
+    let text = text.to_ascii_lowercase();
+    let is_word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    let mut prod = text.contains("生产环境") || text.contains("线上环境");
+    let mut pre = text.contains("预发");
+    let mut fat = text.contains("测试环境")
+        || text.match_indices("env-").any(|(index, prefix)| {
+            let digits = &text[index + prefix.len()..];
+            let rest = digits.trim_start_matches(|ch: char| ch.is_ascii_digit());
+            rest.len() < digits.len()
+                && !text[..index].chars().next_back().is_some_and(is_word)
+                && !rest.chars().next().is_some_and(is_word)
+        });
+    let mut dev = text.contains("开发环境");
+    let mut local = text.contains("本机环境");
+    for token in text.split(|ch| !is_word(ch)) {
+        match token {
+            "prod" | "production" => prod = true,
+            "pre" | "preprod" => pre = true,
+            "fat" | "uat" => fat = true,
+            "dev" => dev = true,
+            "local" => local = true,
+            _ => {}
+        }
+    }
+    let mut matched = None;
+    for (mentioned, env) in [
+        (prod, "prod"),
+        (pre, "pre"),
+        (fat, "fat"),
+        (dev, "dev"),
+        (local, "local"),
+    ] {
+        if mentioned {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(env);
+        }
+    }
+    matched
+}
+
 /// Return the exact user-memory category directory only when `uri` points inside
 /// a user memories category folder (never project resources or filename substrings).
 pub fn user_memory_category(uri: &str) -> Option<MemoryCategory> {
@@ -163,10 +238,12 @@ pub fn resolve_route_for_agent(
             .unwrap_or_else(|| mapping.local_path.clone());
         let canonical_map = fs::canonicalize(&expanded).unwrap_or(expanded);
         if canonical_cwd.starts_with(&canonical_map) {
-            let slug = canonical_map
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_string());
+            let slug = resource_uri_slug(&mapping.resource_uri).or_else(|| {
+                canonical_map
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_string())
+            });
             return ResolvedRoute {
                 target_resource_uri: with_trailing_slash(&mapping.resource_uri),
                 target_memory_uri: USER_MEMORIES_URI.to_string(),
@@ -261,21 +338,32 @@ pub fn is_protected_rule_path(policy: &PolicyConfig, candidate: &str) -> bool {
         || normalized.match_indices('/').any(|(index, _)| set.is_match(&normalized[index + 1..]))
 }
 
+fn resource_uri_slug(uri: &str) -> Option<String> {
+    uri.trim()
+        .trim_end_matches('/')
+        .strip_prefix("viking://")
+        .and_then(|rest| rest.rsplit('/').next())
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_owned)
+}
+
 fn read_project_policy_uri(cwd: &Path) -> Option<(String, Option<String>)> {
-    let policy_file = cwd.join("RESOURCE_POLICY.md");
-    let text = fs::read_to_string(policy_file).ok()?;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("resource_uri:") {
-            let uri = rest.trim().trim_matches('"').trim_matches('\'').to_string();
-            if uri.starts_with("viking://") {
-                let slug = uri
-                    .trim_end_matches('/')
-                    .rsplit('/')
-                    .next()
-                    .map(|s| s.to_string());
-                return Some((uri, slug));
+    for dir in cwd.ancestors().take(6) {
+        if let Ok(text) = fs::read_to_string(dir.join("RESOURCE_POLICY.md")) {
+            if let Some(found) = text.lines().find_map(|line| {
+                let rest = line.trim().strip_prefix("resource_uri:")?;
+                let uri = rest.trim().trim_matches('"').trim_matches('\'');
+                if !uri.starts_with("viking://") {
+                    return None;
+                }
+                let slug = resource_uri_slug(uri);
+                Some((uri.to_owned(), slug))
+            }) {
+                return Some(found);
             }
+        }
+        if dir.join(".git").exists() {
+            break;
         }
     }
     None
@@ -342,6 +430,84 @@ pub fn parse_repo_slug(remote: &str) -> Option<String> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn parses_dated_event_paths() {
+        assert_eq!(
+            event_path_date_timestamp("viking://~/memories/events/2020/01/10/old.md"),
+            Some(1_578_614_400)
+        );
+        for path in ["2026/02/29/event.md", "2020/1/10/event.md", "2020/13/10/event.md",
+            "2020/01/00/event.md", "020/01/10/event.md", "2020/01/10"] {
+            assert_eq!(event_path_date_timestamp(&format!("viking://~/memories/events/{path}")), None);
+        }
+        assert_eq!(event_path_date_timestamp("viking://~/memories/not-events/2020/01/10/old.md"), None);
+    }
+
+    #[test]
+    fn detects_explicit_query_environments() {
+        for (query, env) in [
+            ("deploy to PROD?", Some("prod")), ("production logs", Some("prod")),
+            ("生产环境", Some("prod")), ("线上环境", Some("prod")),
+            ("pre", Some("pre")), ("PREPROD or 预发", Some("pre")),
+            ("FAT or UAT", Some("fat")), ("测试环境 env-5148", Some("fat")),
+            ("check env-9.", Some("fat")), ("开发环境 or dev", Some("dev")),
+            ("本机环境 or local", Some("local")), ("FAT vs prod", None),
+            ("Compare FAT and dev", None), ("pre vs local", None),
+            ("生产环境与预发对比", None), ("production vs dev", None),
+            ("prod vs env-5148", None), ("product preview developer localhost foo_prod env-9x", None),
+        ] {
+            assert_eq!(detect_query_env(query), env, "{query}");
+        }
+    }
+
+    #[test]
+    fn project_policy_resolves_from_ancestors() {
+        let workspace = tempdir().unwrap();
+        let root = workspace.path();
+        let nested = root.join("repo/src/a/b/c");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(root.join("RESOURCE_POLICY.md"), "resource_uri: 'viking://~/resources/projects/workspace/'").unwrap();
+        fs::write(nested.join("RESOURCE_POLICY.md"), "resource_uri: invalid").unwrap();
+        let policy = PolicyConfig::default();
+        let route = resolve_route(&policy, &nested);
+        assert_eq!(route.project_slug.as_deref(), Some("workspace"));
+        assert_eq!(route.matched_source, RouteMatchSource::ProjectPolicyFile);
+        assert_eq!(project_peer(&route), project_peer(&resolve_route(&policy, root)));
+        assert!(read_project_policy_uri(&nested.join("too-deep")).is_none());
+        fs::write(nested.join("RESOURCE_POLICY.md"), "resource_uri: viking://~/resources/projects/child").unwrap();
+        assert_eq!(resolve_route(&policy, &nested).project_slug.as_deref(), Some("child"));
+
+        // Stop ancestor walk at an inner Git repository root so outer policy cannot hijack it.
+        let inner_repo = root.join("independent/sub");
+        fs::create_dir_all(root.join("independent/.git")).unwrap();
+        fs::create_dir_all(&inner_repo).unwrap();
+        assert!(read_project_policy_uri(&inner_repo).is_none());
+
+        // Two checkouts mapped to the same resource_uri must derive the same project_slug.
+        let checkout_a = root.join("checkout-a");
+        let checkout_b = root.join("checkout-b");
+        fs::create_dir_all(&checkout_a).unwrap();
+        fs::create_dir_all(&checkout_b).unwrap();
+        let mut mapped_policy = PolicyConfig::default();
+        mapped_policy.routing.respect_project_policy_file = false;
+        mapped_policy.routing.workspace_mappings = vec![
+            crate::policy::model::WorkspaceMapping {
+                local_path: checkout_a.to_string_lossy().into_owned(),
+                resource_uri: "viking://resources/projects/shared-app/".into(),
+                visibility: crate::policy::model::VisibilityScope::Shared,
+            },
+            crate::policy::model::WorkspaceMapping {
+                local_path: checkout_b.to_string_lossy().into_owned(),
+                resource_uri: "viking://resources/projects/shared-app/".into(),
+                visibility: crate::policy::model::VisibilityScope::Shared,
+            },
+        ];
+        let route_a = resolve_route(&mapped_policy, &checkout_a);
+        let route_b = resolve_route(&mapped_policy, &checkout_b);
+        assert_eq!(route_a.project_slug.as_deref(), Some("shared-app"));
+        assert_eq!(route_b.project_slug.as_deref(), Some("shared-app"));
+    }
 
     #[test]
     fn detects_machine_local_paths_in_markdown() {

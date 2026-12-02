@@ -58,6 +58,18 @@ const REASON_META: Record<string, { label: string; cls: string }> = {
     label: "TTL 已过期",
     cls: "bg-orange-500/15 text-orange-300 border border-orange-500/25",
   },
+  wrong_machine: {
+    label: "非本机/系统不匹配",
+    cls: "bg-rose-500/15 text-rose-300 border border-rose-500/25",
+  },
+  cross_project_demoted: {
+    label: "跨项目降权拦截",
+    cls: "bg-indigo-500/15 text-indigo-300 border border-indigo-500/25",
+  },
+  cross_env_demoted: {
+    label: "跨环境降权拦截",
+    cls: "bg-amber-500/15 text-amber-300 border border-amber-500/25",
+  },
   max_items_reached: {
     label: "达到单次条数上限",
     cls: "bg-amber-500/15 text-amber-300 border border-amber-500/25",

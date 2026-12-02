@@ -56,6 +56,11 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
       setMsg("保存失败：最低召回相似度门控必须在 0.0 到 1.0 之间。");
       return;
     }
+    const penalty = draft.budget.cross_project_penalty ?? 0.25;
+    if (!Number.isFinite(penalty) || penalty < 0 || penalty > 1) {
+      setMsg("保存失败：跨项目降权幅度必须在 0.0 到 1.0 之间。");
+      return;
+    }
     setSaving(true);
     setMsg(null);
     try {
@@ -125,31 +130,57 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
         </div>
       )}
 
-      <section className="rounded-xl bg-surface-1 border border-border-subtle p-5 flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <label className="text-sm font-semibold text-zinc-100 block">
-            会话归档阈值（Token，0 表示每轮对话结束立即归档）
-          </label>
-          <p className="text-xs text-zinc-400 mt-0.5">
-            达到该 Token 阈值或触发 PreCompact / SessionEnd 时自动提交远端抽取记忆。
-          </p>
+      <section className="rounded-xl bg-surface-1 border border-border-subtle p-5 grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <label className="text-sm font-semibold text-zinc-100 block">
+              会话归档阈值（Token，0 表示每轮立即归档）
+            </label>
+            <p className="text-xs text-zinc-400 mt-0.5">
+              达到该阈值或触发 PreCompact / SessionEnd 时自动提交远端抽取记忆。
+            </p>
+          </div>
+          <input
+            type="number"
+            min={0}
+            step={100}
+            value={draft.global.capture_commit_tokens ?? 0}
+            onChange={(e) =>
+              setDraft((prev) => ({
+                ...prev,
+                global: {
+                  ...prev.global,
+                  capture_commit_tokens: Math.max(0, Math.floor(Number(e.target.value))),
+                },
+              }))
+            }
+            className="w-28 shrink-0 rounded-lg bg-surface-2 border border-border-subtle px-3 py-2 font-mono text-xs text-zinc-200"
+          />
         </div>
-        <input
-          type="number"
-          min={0}
-          step={100}
-          value={draft.global.capture_commit_tokens ?? 0}
-          onChange={(e) =>
-            setDraft((prev) => ({
-              ...prev,
-              global: {
-                ...prev.global,
-                capture_commit_tokens: Math.max(0, Math.floor(Number(e.target.value))),
-              },
-            }))
-          }
-          className="w-36 rounded-lg bg-surface-2 border border-border-subtle px-3 py-2 font-mono text-xs text-zinc-200"
-        />
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <label className="text-sm font-semibold text-zinc-100 block">
+              本机标识别名（可选，如 win-office）
+            </label>
+            <p className="text-xs text-zinc-400 mt-0.5">
+              用于区分多台电脑的本机实体记忆，避免跨机召回无效本地路径。
+            </p>
+          </div>
+          <input
+            value={draft.global.machine_label ?? ""}
+            onChange={(e) =>
+              setDraft((prev) => ({
+                ...prev,
+                global: {
+                  ...prev.global,
+                  machine_label: e.target.value,
+                },
+              }))
+            }
+            placeholder="自动按 OS 识别"
+            className="w-36 shrink-0 rounded-lg bg-surface-2 border border-border-subtle px-3 py-2 font-mono text-xs text-zinc-200"
+          />
+        </div>
       </section>
       {/* 1. Scope Router */}
       <section className="rounded-xl bg-surface-1 border border-border-subtle p-5 space-y-4">
@@ -361,6 +392,44 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
                 setDraft({
                   ...draft,
                   budget: { ...draft.budget, max_recall_items: next },
+                });
+              }}
+              className="w-20 bg-surface-1 border border-border-subtle rounded px-2 py-1 font-mono text-zinc-200"
+            />
+          </div>
+          <label className="p-3 rounded-lg bg-surface-2 border border-border-subtle flex items-center justify-between gap-3">
+            <div>
+              <div className="font-medium text-zinc-200">启用项目 / 机器 / 环境三层召回隔离</div>
+              <div className="text-[11px] text-zinc-400">拦截异机本地记忆，跨项目与跨环境按降权保留处理</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={draft.budget.scope_isolation_enabled ?? true}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  budget: { ...draft.budget, scope_isolation_enabled: e.target.checked },
+                })
+              }
+            />
+          </label>
+          <div className="p-3 rounded-lg bg-surface-2 border border-border-subtle flex items-center justify-between gap-3">
+            <div>
+              <div className="font-medium text-zinc-200">跨项目召回降权幅度（0.0–1.0）</div>
+              <div className="text-[11px] text-zinc-400">其他项目记忆扣除该分值后参与排序，低于门控则跳过</div>
+            </div>
+            <input
+              type="number"
+              min={0}
+              max={1}
+              step={0.05}
+              value={draft.budget.cross_project_penalty ?? 0.25}
+              onChange={(e) => {
+                const raw = Number(e.target.value);
+                const clamped = Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0;
+                setDraft({
+                  ...draft,
+                  budget: { ...draft.budget, cross_project_penalty: clamped },
                 });
               }}
               className="w-20 bg-surface-1 border border-border-subtle rounded px-2 py-1 font-mono text-zinc-200"
@@ -801,11 +870,11 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
             />
           </div>
           <div className="space-y-1.5">
-            <label className="text-zinc-400">Events 默认 TTL 天数（0=不强制）</label>
+            <label className="text-zinc-400">Events 默认 TTL 天数（0=不强制，推荐 14）</label>
             <input
               type="number"
               min={0}
-              value={draft.lifecycle.archival.episode_default_ttl_days ?? 0}
+              value={draft.lifecycle.archival.episode_default_ttl_days ?? 14}
               onChange={(e) =>
                 setDraft({
                   ...draft,
@@ -814,6 +883,28 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
                     archival: {
                       ...draft.lifecycle.archival,
                       episode_default_ttl_days: Math.max(0, Number(e.target.value)),
+                    },
+                  },
+                })
+              }
+              className="w-full bg-surface-2 border border-border-subtle rounded-lg px-3 py-2 font-mono text-zinc-200"
+            />
+          </div>
+          <div className="space-y-1.5">
+            <label className="text-zinc-400">单篇 Event 归档体积上限（字节，0=不限制）</label>
+            <input
+              type="number"
+              min={0}
+              step={1024}
+              value={draft.lifecycle.archival.max_event_bytes ?? 8192}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  lifecycle: {
+                    ...draft.lifecycle,
+                    archival: {
+                      ...draft.lifecycle.archival,
+                      max_event_bytes: Math.max(0, Math.floor(Number(e.target.value))),
                     },
                   },
                 })

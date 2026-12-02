@@ -34,6 +34,8 @@ pub struct GlobalPolicy {
     pub capture_commit_tokens: u64,
     pub active_profile: String,
     pub default_visibility: VisibilityScope,
+    #[serde(default)]
+    pub machine_label: String,
 }
 
 impl Default for GlobalPolicy {
@@ -43,6 +45,7 @@ impl Default for GlobalPolicy {
             capture_commit_tokens: 0,
             active_profile: "default".to_string(),
             default_visibility: VisibilityScope::Private,
+            machine_label: String::new(),
         }
     }
 }
@@ -112,6 +115,10 @@ pub struct BudgetPolicy {
     pub auto_expand_l1_threshold: f32,
     pub max_recall_tokens: usize,
     pub min_recall_score: f32,
+    #[serde(default = "default_true")]
+    pub scope_isolation_enabled: bool,
+    #[serde(default = "default_cross_project_penalty")]
+    pub cross_project_penalty: f32,
     pub max_recall_items: usize,
     pub category_quotas: HashMap<MemoryCategory, usize>,
     pub agent_overrides: HashMap<AgentId, AgentBudgetOverride>,
@@ -172,6 +179,8 @@ impl Default for BudgetPolicy {
             auto_expand_l1_threshold: 0.80,
             max_recall_tokens: 2000,
             min_recall_score: 0.60,
+            scope_isolation_enabled: default_true(),
+            cross_project_penalty: default_cross_project_penalty(),
             max_recall_items: 3,
             category_quotas,
             agent_overrides,
@@ -283,6 +292,10 @@ pub struct EffectiveBudget {
     pub default_recall_layer: ContextLayer,
     pub max_recall_tokens: usize,
     pub min_recall_score: f32,
+    #[serde(default = "default_true")]
+    pub scope_isolation_enabled: bool,
+    #[serde(default = "default_cross_project_penalty")]
+    pub cross_project_penalty: f32,
     pub max_recall_items: usize,
     pub auto_expand_l1_threshold: f32,
 }
@@ -305,6 +318,8 @@ impl BudgetPolicy {
                 .unwrap_or(self.max_recall_tokens),
             auto_expand_l1_threshold: self.auto_expand_l1_threshold,
             min_recall_score: self.min_recall_score,
+            scope_isolation_enabled: self.scope_isolation_enabled,
+            cross_project_penalty: self.cross_project_penalty,
             max_recall_items: self.max_recall_items,
         }
     }
@@ -361,7 +376,10 @@ pub struct ArchivalPolicy {
     pub min_hit_count: u32,
     pub archive_uri: String,
     pub respect_ttl_expiry: bool,
+    #[serde(default = "default_episode_ttl_days")]
     pub episode_default_ttl_days: u32,
+    #[serde(default = "default_max_event_bytes")]
+    pub max_event_bytes: usize,
 }
 
 impl Default for ArchivalPolicy {
@@ -372,9 +390,22 @@ impl Default for ArchivalPolicy {
             min_hit_count: 1,
             archive_uri: "viking://~/archive/".to_string(),
             respect_ttl_expiry: true,
-            episode_default_ttl_days: 0,
+            episode_default_ttl_days: default_episode_ttl_days(),
+            max_event_bytes: default_max_event_bytes(),
         }
     }
+}
+
+fn default_episode_ttl_days() -> u32 {
+    14
+}
+
+fn default_max_event_bytes() -> usize {
+    8192
+}
+
+pub(super) fn default_cross_project_penalty() -> f32 {
+    0.25
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
