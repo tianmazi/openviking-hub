@@ -493,12 +493,12 @@ mod tests {
         mapped_policy.routing.respect_project_policy_file = false;
         mapped_policy.routing.workspace_mappings = vec![
             crate::policy::model::WorkspaceMapping {
-                local_path: checkout_a.to_string_lossy().into_owned(),
+                local_path: checkout_a.clone(),
                 resource_uri: "viking://resources/projects/shared-app/".into(),
                 visibility: crate::policy::model::VisibilityScope::Shared,
             },
             crate::policy::model::WorkspaceMapping {
-                local_path: checkout_b.to_string_lossy().into_owned(),
+                local_path: checkout_b.clone(),
                 resource_uri: "viking://resources/projects/shared-app/".into(),
                 visibility: crate::policy::model::VisibilityScope::Shared,
             },
