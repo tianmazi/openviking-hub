@@ -45,6 +45,7 @@ struct MockState {
     recall_results: Option<Value>,
     l2_reads: Vec<String>,
     memory_mod_time: Option<&'static str>,
+    truncated_tree_prefix: Option<&'static str>,
     stalled_scope_prefix: Option<&'static str>,
     long_overview: bool,
     merge_score: Option<f64>,
@@ -134,11 +135,13 @@ async fn start_mock_openviking_server(state: Arc<Mutex<MockState>>) -> String {
                     }
                     ("GET", "/api/v1/fs/ls") => {
                         let guard = st.lock().unwrap();
+                        let norm = uri_param.trim_end_matches('/');
+                        let prefix = format!("{norm}/");
                         let items: Vec<Value> = guard
                             .files
                             .keys()
-                            .filter(|k| k.starts_with(&uri_param))
-                            .map(|k| json!({ "uri": k, "isDir": false }))
+                            .filter(|k| k.starts_with(&prefix))
+                            .map(|k| json!({ "uri": k, "isDir": false, "modTime": guard.memory_mod_time }))
                             .collect();
                         json!({ "status": "ok", "result": items })
                     }
@@ -152,12 +155,20 @@ async fn start_mock_openviking_server(state: Arc<Mutex<MockState>>) -> String {
                             let code = if failure.starts_with("503") { "UNAVAILABLE" } else { "NOT_FOUND" };
                             json!({ "status": "error", "error": { "code": code, "message": "Memories unavailable" } })
                         } else {
-                            let items: Vec<Value> = guard
+                            let mut items: Vec<Value> = guard
                                 .files
                                 .keys()
                                 .filter(|k| k.starts_with(&uri_param))
+                                .filter(|k| {
+                                    guard
+                                        .truncated_tree_prefix
+                                        .is_none_or(|p| !k.starts_with(p))
+                                })
                                 .map(|k| json!({ "uri": k, "isDir": false, "modTime": guard.memory_mod_time }))
                                 .collect();
+                            if let Some(prefix) = guard.truncated_tree_prefix {
+                                items.push(json!({ "uri": prefix.trim_end_matches('/'), "isDir": true }));
+                            }
                             json!({ "status": "ok", "result": items })
                         }
                     }
@@ -1755,4 +1766,45 @@ async fn e2e_incremental_scan_retries_read_and_find_failures_then_skips_unchange
     let guard = state.lock().unwrap();
     assert_eq!(guard.l2_reads, [NOTE, NOTE, NOTE]);
     assert_eq!(guard.scoped_searches.len(), 2);
+}
+
+#[tokio::test]
+async fn e2e_dreaming_expands_truncated_nested_events_and_protects_profile_root() {
+    const OLD_EVENT: &str = "viking://~/memories/events/2026/11/30/old-event.md";
+    const SUMMARY: &str = "viking://~/memories/events/2026/11/30/.abstract.md";
+    const PROFILE: &str = "viking://~/memories/profile.md";
+    let state = Arc::new(Mutex::new(MockState {
+        files: HashMap::from([
+            (OLD_EVENT.into(), "Historical rollout event.".into()),
+            (SUMMARY.into(), "Directory abstract.".into()),
+            (PROFILE.into(), r"Local workspace E:/pi_workspace/code_work/tha_dev".into()),
+        ]),
+        memory_mod_time: Some("2020-01-01T00:00:00Z"),
+        truncated_tree_prefix: Some("viking://~/memories/events/2026/11/"),
+        ..Default::default()
+    }));
+    let url = start_mock_openviking_server(state.clone()).await;
+    let client = test_client(&url, "nested-events");
+    let db = DesktopDb::open_in_memory().unwrap();
+    let mut policy = PolicyConfig::default();
+    policy.lifecycle.archival.enabled = true;
+    policy.lifecycle.archival.respect_ttl_expiry = true;
+    policy.lifecycle.archival.episode_default_ttl_days = 14;
+    policy.lifecycle.dreaming.dedupe_and_merge = false;
+    policy.lifecycle.dreaming.demote_cold_index = false;
+    policy.lifecycle.dreaming.compile_wiki = false;
+
+    let (_, staged) = run_dreaming(&client, &db, &policy, "e2e-nested").await.unwrap();
+    assert!(
+        staged.iter().any(|c| c.target_uri == OLD_EVENT && c.action == ChangeAction::Archive),
+        "Nested event hidden behind truncated tree dir must be discovered and archived by TTL"
+    );
+    assert!(
+        staged.iter().all(|c| c.target_uri != SUMMARY),
+        "Internal .abstract.md summary files must never be staged"
+    );
+    assert!(
+        staged.iter().all(|c| !(c.target_uri == PROFILE && c.action == ChangeAction::Reclassify)),
+        "Singleton root profile.md must not be moved out by Reclassify"
+    );
 }

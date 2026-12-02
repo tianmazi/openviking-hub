@@ -28,6 +28,7 @@ pub fn user_memory_category(uri: &str) -> Option<MemoryCategory> {
         })?;
     match after_memories.split('/').next()? {
         "profile" => Some(MemoryCategory::Profile),
+        "profile.md" if after_memories == "profile.md" => Some(MemoryCategory::Profile),
         "preferences" => Some(MemoryCategory::Preferences),
         "entities" => Some(MemoryCategory::Entities),
         "events" => Some(MemoryCategory::Events),
@@ -397,6 +398,14 @@ mod tests {
         );
         assert_eq!(
             user_memory_category("viking://user/alice/memories/profile/bio.md"),
+            Some(MemoryCategory::Profile)
+        );
+        assert_eq!(
+            user_memory_category("viking://user/alice/memories/profile.md"),
+            Some(MemoryCategory::Profile)
+        );
+        assert_eq!(
+            user_memory_category("viking://~/memories/profile.md"),
             Some(MemoryCategory::Profile)
         );
         assert_eq!(

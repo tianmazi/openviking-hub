@@ -169,12 +169,12 @@ pub async fn run_dreaming(
     let mut seen_merge_pairs: HashSet<(String, String)> = HashSet::new();
     let mut reserved_reclassify_dests: HashSet<String> = HashSet::new();
     if let Some(mem_tree) = mem_tree {
-        let mem_entries = listing_entries(&mem_tree);
+        let mem_entries = harvest_memory_entries(client, &mem_tree, &mut had_transient_scan_error).await;
         let existing_uris: HashSet<String> = mem_entries
             .iter()
             .filter_map(|item| file_uri(item).map(str::to_owned))
             .collect();
-        for item in mem_entries {
+        for item in &mem_entries {
             let Some(uri) = file_uri(item) else {
                 continue;
             };
@@ -206,6 +206,7 @@ pub async fn run_dreaming(
             let can_merge = dreaming.dedupe_and_merge && analyze_mutable;
             let can_reclassify = dreaming.reclassify_misplaced
                 && is_reclassify_eligible
+                && !uri.to_ascii_lowercase().ends_with("/memories/profile.md")
                 && exact_mem_cat.is_some_and(|c| {
                     policy.lifecycle.is_mutable(c)
                         && matches!(c, MemoryCategory::Preferences | MemoryCategory::Profile)
@@ -1396,6 +1397,90 @@ fn is_transient_scan_error(error: &OvClientError) -> bool {
         || matches!(error, OvClientError::Api { status, code, .. }
             if matches!(*status, 408 | 425 | 429 | 500..=599)
                 || matches!(code.as_str(), "UNAVAILABLE" | "TIMEOUT" | "RATE_LIMITED"))
+}
+
+async fn harvest_memory_entries(
+    client: &OvClient,
+    mem_tree: &Value,
+    had_transient_scan_error: &mut bool,
+) -> Vec<Value> {
+    let initial = listing_entries(mem_tree);
+    let mut seen_files: HashSet<String> = HashSet::new();
+    let mut files: Vec<Value> = Vec::new();
+    let mut dirs: Vec<String> = Vec::new();
+    let mut all_uris: Vec<String> = Vec::new();
+
+    for entry in initial {
+        if let Some(uri) = entry.get("uri").and_then(Value::as_str).or_else(|| entry.as_str()) {
+            let norm = uri.trim_end_matches('/');
+            if is_directory(entry) {
+                all_uris.push(norm.to_owned());
+                dirs.push(norm.to_owned());
+            } else if !is_internal_summary_file(uri) {
+                all_uris.push(norm.to_owned());
+                if seen_files.insert(uri.to_owned()) {
+                    files.push(entry.clone());
+                }
+            }
+        }
+    }
+
+    // Expand leaf directories that server-side `tree` truncated due to default depth limits
+    // (e.g. `events/2026/11` -> `events/2026/11/30/*.md`).
+    let mut queue: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
+    let mut visited_dirs: HashSet<String> = HashSet::new();
+    for dir in dirs {
+        let prefix = format!("{dir}/");
+        let has_descendant = all_uris.iter().any(|u| u.starts_with(&prefix));
+        if !has_descendant && visited_dirs.insert(dir.clone()) {
+            queue.push_back((dir, 0));
+        }
+    }
+
+    const MAX_EXPAND_DEPTH: usize = 6;
+    const MAX_LS_CALLS: usize = 64;
+    let mut ls_calls = 0usize;
+    while let Some((dir, depth)) = queue.pop_front() {
+        if depth >= MAX_EXPAND_DEPTH || ls_calls >= MAX_LS_CALLS {
+            break;
+        }
+        ls_calls += 1;
+        match client.ls(&dir).await {
+            Ok(val) => {
+                for entry in listing_entries(&val) {
+                    let Some(uri) = entry
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .or_else(|| entry.as_str())
+                    else {
+                        continue;
+                    };
+                    let norm = uri.trim_end_matches('/');
+                    if norm == dir {
+                        continue;
+                    }
+                    if is_directory(entry) {
+                        if visited_dirs.insert(norm.to_owned()) {
+                            queue.push_back((norm.to_owned(), depth + 1));
+                        }
+                    } else if !is_internal_summary_file(uri) && seen_files.insert(uri.to_owned()) {
+                        files.push(entry.clone());
+                    }
+                }
+            }
+            Err(error) if is_not_found(&error) => {}
+            Err(error) => {
+                *had_transient_scan_error |= is_transient_scan_error(&error);
+            }
+        }
+    }
+
+    files
+}
+
+fn is_internal_summary_file(uri: &str) -> bool {
+    let lower = uri.to_ascii_lowercase();
+    lower.ends_with("/.abstract.md") || lower.ends_with("/.overview.md")
 }
 
 async fn list_project_dirs(client: &OvClient, root: &str) -> Vec<String> {
