@@ -113,16 +113,18 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "recall",
-            "description": "Search shared OpenViking memories and project resources with policy-governed L0/L1/L2 token budgeting. Use read_uri for details.",
+            "description": "Search shared OpenViking memories and project resources with policy-governed L0/L1/L2 token budgeting. Use read_uri for details. For an explicit handoff, pass task_id or list_tasks and ask the user which task to resume.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Natural language search query" },
+                    "task_id": { "type": "string", "description": "Exact task or PR, e.g. PR-42" },
+                    "list_tasks": { "type": "boolean", "description": "List handoff IDs in this workspace without reading their progress" },
                     "target_uri": { "type": "string", "description": "Defaults to the workspace scope. Use a viking:// URI to override it or an empty string for global recall." },
                     "cwd": { "type": "string", "description": "Optional active workspace directory path for project routing and scope isolation (pass session cwd from global MCP hosts like DeepSeek Harness)." },
                     "limit": { "type": "integer", "description": "Maximum items to return" }
                 },
-                "required": ["query"]
+                "anyOf": [{"required":["query"]}, {"required":["task_id"]}, {"required":["list_tasks"]}]
             }
         },
         {
@@ -132,7 +134,13 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "uri": { "type": "string", "description": "Optional target viking:// URI (auto-routed if omitted)" },
-                    "content": { "type": "string", "description": "Markdown content to store" },
+                    "content": { "type": "string", "description": "Markdown note or current progress for a handoff" },
+                    "task_id": { "type": "string", "description": "Only on explicit handoff or task pause. Replaces this project task's summary. Include decision, remaining, next_step and source_ref." },
+                    "decision": { "type": "string", "description": "Confirmed decision and reason, including rejected approach" },
+                    "remaining": { "type": "string", "description": "Unfinished or unverified work" },
+                    "next_step": { "type": "string" },
+                    "source_ref": { "type": "string", "description": "PR, change link or session reference" },
+                    "source_session": { "type": "string" },
                     "cwd": { "type": "string", "description": "Optional active workspace directory path for project routing and default project tagging (pass session cwd from global MCP hosts like DeepSeek Harness)." },
                     "visibility": { "type": "string", "enum": ["shared", "private"], "description": "Use 'private' to isolate into this agent's private namespace when enabled" },
                     "verified": { "type": "boolean", "description": "Optional verification flag for Write-Gate provenance" },
@@ -225,6 +233,35 @@ pub(crate) async fn call_tool_in_workspace(
     let effective_cwd = resolve_effective_cwd(&args, cwd);
 
     match name {
+        "recall" if args.get("task_id").is_some() || args["list_tasks"] == true => {
+            let route = resolve_route_for_agent(policy, &effective_cwd, Some(agent));
+            let root = handoff_root(&route)?;
+            check_access(&root)?;
+            if args["list_tasks"] == true {
+                let items = client.ls(&root).await.map_err(|e| e.to_string())?;
+                let ids: Vec<_> = items.as_array().into_iter().flatten()
+                    .filter_map(|item| item["uri"].as_str()?.strip_prefix(&root)?.strip_suffix(".md"))
+                    .filter(|id| valid_task_id(id)).collect();
+                return Ok(format!("Select a task_id to resume: {}", json!(ids)));
+            }
+            let uri = task_uri(&root, &args)?;
+            let raw = extract_content_text(&client.read_content(&uri, "l2").await.map_err(|e| e.to_string())?);
+            let ctx = RecallContext::from_policy_route(policy, &route, "");
+            if raw.trim().is_empty() || ctx.content_scope_error(&uri, &raw).is_some()
+                || is_recall_excluded(&raw, true, Utc::now().timestamp()) {
+                return Err("No active handoff in this scope".into());
+            }
+            let saved = raw.lines().find_map(|s| s.strip_prefix("Commit: ")).unwrap_or("unknown");
+            let current = git_value(&effective_cwd, &["rev-parse", "--verify", "HEAD"]);
+            let warning = if saved == "unknown" || current == "unknown" {
+                "版本未知，请先核对工作区。".to_owned()
+            } else if current != saved {
+                format!("版本不一致，交接提交 {saved}，当前提交 {current}。请先检查差异。")
+            } else {
+                "提交一致，未提交的文件不会同步。".to_owned()
+            };
+            Ok(wrap_ifc_readonly(&format!("{warning}\n{raw}"), &uri, "reference"))
+        }
         "recall" => {
             let query = args
                 .get("query")
@@ -332,7 +369,13 @@ pub(crate) async fn call_tool_in_workspace(
             let explicit_uri = args.get("uri").and_then(Value::as_str);
             let route = resolve_route_for_agent(policy, &effective_cwd, Some(agent));
             let mut rerouted_from_category = None;
-            let uri = if let Some(uri) = explicit_uri {
+            let handoff = args.get("task_id").is_some();
+            let uri = if handoff {
+                if explicit_uri.is_some() || visibility != "shared" || category.is_some() || args.get("project").is_some() {
+                    return Err("Handoffs use the current project only. Omit uri, category, visibility and project.".into());
+                }
+                task_uri(&handoff_root(&route)?, &args)?
+            } else if let Some(uri) = explicit_uri {
                 uri.to_owned()
             } else {
                 let base_prefix = if visibility == "private" {
@@ -424,6 +467,19 @@ pub(crate) async fn call_tool_in_workspace(
                 let machine = policy.global.machine_label.trim();
                 prov.machine = (!machine.is_empty()).then(|| machine.to_owned());
             }
+            let summary;
+            let content = if handoff {
+                let field = |key: &str| args[key].as_str().map(str::trim).filter(|v| !v.is_empty())
+                    .ok_or_else(|| format!("Handoff requires {key}"));
+                let branch = git_value(&effective_cwd, &["branch", "--show-current"]);
+                let commit = git_value(&effective_cwd, &["rev-parse", "--verify", "HEAD"]);
+                summary = format!(
+                    "# {}\nBranch: {branch}\nCommit: {commit}\nSource: {}\nSession: {}\n\n进度：{}\n决定：{}\n待确认：{}\n下一步：{}",
+                    field("task_id")?, field("source_ref")?, args["source_session"].as_str().unwrap_or("unknown"),
+                    field("content")?, field("decision")?, field("remaining")?, field("next_step")?,
+                );
+                summary.as_str()
+            } else { content };
             let enriched_content = render_with_provenance(content, &prov);
 
             let res = client
@@ -487,6 +543,30 @@ pub(crate) async fn call_tool_in_workspace(
         }
         _ => Err(format!("Unknown tool: {}", name)),
     }
+}
+
+fn handoff_root(route: &ResolvedRoute) -> Result<String, String> {
+    if route.is_fallback_inbox {
+        return Err("Map the workspace before using task handoffs".into());
+    }
+    Ok(format!("{}handoffs/", route.target_resource_uri))
+}
+
+fn valid_task_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn task_uri(root: &str, args: &Value) -> Result<String, String> {
+    let id = args["task_id"].as_str().filter(|id| valid_task_id(id))
+        .ok_or("Use a task ID such as PR-42 (letters, digits, hyphens and underscores)")?;
+    Ok(format!("{root}{id}.md"))
+}
+
+fn git_value(cwd: &Path, args: &[&str]) -> String {
+    ov_core::platform::silent_command("git").current_dir(cwd).args(args).output()
+        .ok().filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|v| !v.is_empty()).unwrap_or_else(|| "unknown".into())
 }
 
 fn resolve_effective_cwd(args: &Value, fallback: &Path) -> PathBuf {
@@ -976,6 +1056,8 @@ pub(crate) async fn render_recall(
     limit: Option<usize>,
 ) -> (String, String, Vec<RecallHitRecord>) {
     let now_ts = Utc::now().timestamp();
+    // Short-lived task progress is only retrieved by explicit task ID.
+    candidates.retain(|item| !item.uri.contains("/handoffs/"));
     let l2_cache = hydrate_candidate_scope(
         client,
         &mut candidates,

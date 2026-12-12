@@ -2187,3 +2187,44 @@ async fn unmapped_workspace_never_injects_inbox() {
     assert!(hook::execute_hook("user-prompt-submit", AgentId::Codex, &payload, &policy, &client, None).await.is_empty());
     assert!(state.lock().unwrap().scoped_searches.is_empty());
 }
+
+#[tokio::test]
+async fn handoffs_select_a_single_task_across_checkouts_and_flag_revision_drift() {
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let client = test_client(&start_mock_openviking_server(state.clone()).await, "shared");
+    let policy = PolicyConfig::default();
+    let a = tempdir().unwrap();
+    let b = tempdir().unwrap();
+    for (dir, message) in [(&a, "before"), (&b, "after")] {
+        std::fs::write(dir.path().join("RESOURCE_POLICY.md"), "resource_uri: viking://resources/projects/demo/").unwrap();
+        for args in [vec!["init", "-q"], vec!["-c", "user.name=Test", "-c", "user.email=test@example.org",
+            "commit", "--allow-empty", "-qm", message]] {
+            assert!(std::process::Command::new("git").current_dir(dir.path()).args(args).status().unwrap().success());
+        }
+    }
+    for (task, progress) in [("PR-42", "callback updated"), ("PR-43", "other work")] {
+        let request = json!({"name":"remember","arguments":{
+            "task_id":task, "content":progress, "decision":"lock expires, use idempotency key",
+            "remaining":"concurrency test", "next_step":"check migration", "source_ref":task, "source_session":"s42"
+        }});
+        mcp::call_tool_in_workspace(AgentId::ClaudeCode, &request, &policy, &client, None, a.path()).await.unwrap();
+    }
+    let recall = |args| json!({"name":"recall","arguments":args});
+    let choices = mcp::call_tool_in_workspace(AgentId::Codex, &recall(json!({"list_tasks":true})),
+        &policy, &client, None, b.path()).await.unwrap();
+    assert!(choices.contains("PR-42") && choices.contains("PR-43") && !choices.contains("other work"));
+    let output = mcp::call_tool_in_workspace(AgentId::Codex, &recall(json!({"task_id":"PR-42"})),
+        &policy, &client, None, b.path()).await.unwrap();
+    for expected in ["版本不一致", "callback updated", "lock expires", "concurrency test", "check migration", "s42", "updated_at"] {
+        assert!(output.contains(expected), "{output}");
+    }
+    assert!(!output.contains("other work"));
+    assert!(mcp::call_tool_in_workspace(AgentId::Codex, &recall(json!({"task_id":"../PR-42"})),
+        &policy, &client, None, b.path()).await.is_err());
+    state.lock().unwrap().recall_results = Some(json!([{
+        "uri":"viking://resources/projects/demo/handoffs/PR-43.md", "score":1.0,"snippet":"other work"
+    }]));
+    let generic = mcp::call_tool_in_workspace(AgentId::Codex, &recall(json!({"query":"continue"})),
+        &policy, &client, None, b.path()).await.unwrap();
+    assert!(!generic.contains("other work") && !generic.contains("PR-43"));
+}
