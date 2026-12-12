@@ -20,7 +20,7 @@
 
 ## What It Does
 
-If you switch between **Claude Code**, **Codex**, **pi**, and **Antigravity**, each agent keeps its own isolated notes and forgets what the others learned. **OpenViking Hub** connects them to one shared [OpenViking](https://docs.openviking.ai/en/) memory server with a desktop control plane, a zero-dependency Rust bridge (`ov-bridge`), and a **PR-style Dreaming review console** that keeps memory accurate, compact, and safe.
+**OpenViking Hub** connects coding agents to one [OpenViking](https://docs.openviking.ai/en/) server through a Rust bridge (`ov-bridge`). Share project knowledge across workspaces and resume a specific task on another device.
 
 ```mermaid
 flowchart LR
@@ -32,7 +32,7 @@ flowchart LR
   end
 
   Bridge["ov-bridge<br/>Single Rust Binary<br/>(stdio MCP + Lifecycle Hooks)"]
-  Hub["OpenViking Hub<br/>Desktop Console & Dreaming Engine<br/>(Tauri v2 + SQLite)"]
+  Hub["OpenViking Hub<br/>Desktop Console<br/>(Tauri v2 + SQLite)"]
   Server["OpenViking Server<br/>Memories · Resources · Snapshots · Wiki"]
 
   Agents <--> Bridge
@@ -82,11 +82,11 @@ Open **OpenViking Hub**, enter your OpenViking server URL and API Key (multi-pro
 > Want to explore the UI first without a server? Run `npm run dev` for the built-in mock preview.
 
 ### 3. One-Click Connect Your Agents
-Go to the **Agents** tab, pick your installed agents (Claude Code, Codex, pi, Antigravity, or WSL distros), and click **Connect**.
+Go to the **Connections** tab, pick your installed agents (Claude Code, Codex, pi, Antigravity, or WSL distros), and click **Connect**.
 - `ov-bridge` is automatically extracted to `~/.openviking/bin/` — **no Node.js, `npx`, Python, or Bash required**.
-- Keep coding as usual: memories are automatically scoped by project, recalled within your token budget, and staged for background Dreaming review.
+- Run `ov-bridge doctor` in each checkout. Compare server, account, user, resource URI and `project_peer`. Map unidentified workspaces in Settings or via `RESOURCE_POLICY.md` before automatic project recall.
 
-> **Privacy Note**: Capture does not scrub secrets before ingest. Toggle **Privacy Mode** anytime from the sidebar or system tray to pause capture immediately — skipped turns leave a watermark so turning capture back on never backfills private conversations.
+> Capture does not scrub secrets. Legacy paused capture maps to read-only mode. Queries still reach the server while writes and sync pause. Privacy mode blocks remote memory requests. Skipped turns keep exclusion markers to prevent later backfill.
 
 ---
 
@@ -94,22 +94,25 @@ Go to the **Agents** tab, pick your installed agents (Claude Code, Codex, pi, An
 
 ### 1. Precision Context Assembly & Prompt-Injection Defense
 - **Less-is-more recall gating**: Configurable minimum similarity threshold (`min_recall_score`, default `0.60`) and strict per-turn item cap (`max_recall_items`, default `3`) prevent noisy matches from diluting agent attention.
-- **Tiered L0 → L1/L2 budgeting**: Per-agent token budgets, six-category quotas (`profile`, `preferences`, `entities`, `events`, `cases`, `patterns`), and automatic L1 expansion for high-confidence hits.
+- Scope filters exclude mismatched projects, machines and explicitly conflicting environments. L0 summaries share a total token and item budget. Use `read_uri` for L1 or L2 details.
 - **IFC read-only boundary**: Every recalled block is wrapped in `<openviking_memory_reference readonly="true">` with closing-tag escaping so untrusted memory text cannot hijack system instructions.
 - **Protected rule files**: `CLAUDE.md`, `AGENTS.md`, `.cursorrules`, and `.agents/rules/**` are read-only by default and never overwritten by memory consolidation.
 
-### 2. Dreaming Background Consolidation & PR-Style Review
-Run Dreaming on a schedule (`cron`), by session count, or on demand — then inspect proposals with line-by-line diffs (`J/K/A/X/E/⌘↵`) before anything touches remote memory:
-- **5 Knowledge Relations**: Classifies overlapping memories into `DUPLICATES`, `UPDATES`, `EXTENDS`, `CONFLICTS` (forced high-risk, never auto-archived), and `DERIVES` using deterministic rules, local CLI (`claude -p` / `codex exec`), or an OpenAI-compatible endpoint (e.g. Ollama).
-- **Version Lineage (`superseded`)**: Replaced facts are archived to `archive/merged-*` with `status: superseded` and `superseded_by` pointers rather than blindly overwritten.
-- **Top-Layer Pruning (`DemoteFromIndex`)**: Automatically proposes demoting cold or oversized `index_priority: high` entries back to normal so startup context stays lean.
-- **Incremental Local Transcript Verification**: Tracks outbox watermarks and cross-checks recently changed notes against committed local session transcripts (`skipped` privacy turns excluded) to catch factual drift.
-- **Event TTL Auto-Expiry**: Respects Frontmatter `expires_at` (and optional `events` default TTL) — expired memories are blocked from recall immediately and archived to `archive/expired-*`.
-- **Snapshot & Rollback**: Every commit creates an OpenViking snapshot, checks SHA-256 `base_hash` against remote drift, and supports one-click batch rollback.
+### 2. Task handoffs across devices
 
-### 3. Live Observability & Multi-Profile Control
-- Switch between work/personal OpenViking profiles with strict SQLite & recall isolation.
-- Watch live agent-to-memory flow animations, inspect recall latency/token events, and browse L0/L1/L2 layers in the built-in Explorer.
+Ask an MCP-connected agent to save an explicit handoff. Each project keeps one current summary per task ID.
+
+```json
+{"name":"remember","arguments":{"task_id":"PR-42","content":"Callback updated","decision":"Use an idempotency key because locks expire","remaining":"Concurrency test","next_step":"Check migration","source_ref":"PR-42","source_session":"session-A"}}
+```
+
+Call `recall` with `{"list_tasks":true}`, then pass `{"task_id":"PR-42"}` in the other checkout. Handoffs record branch and commit and warn about revision drift. Share code separately through Git.
+
+### 3. Diagnostics and corrections
+
+- Check delivery, remote sessions and extraction tasks under Connections. Inspect matches and injection under Settings. Missing identifiers mean the source cannot be traced.
+- Search, edit, supersede or delete a memory. Review the diff and confirm. The desktop checks remote content and snapshots the entry before changing it. Undo is scoped to the last correction or deletion per profile and requires server snapshot support.
+- Upgrades disable schedules, session triggers, automatic application and hot, cold or size-based archival. Successful commits no longer duplicate transcripts. Settings includes optional cleanup of legacy copies, snapshot history and manual inbox sorting.
 
 ---
 

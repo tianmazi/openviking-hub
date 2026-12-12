@@ -123,8 +123,7 @@ fn tool_definitions() -> Value {
                     "target_uri": { "type": "string", "description": "Defaults to the workspace scope. Use a viking:// URI to override it or an empty string for global recall." },
                     "cwd": { "type": "string", "description": "Optional active workspace directory path for project routing and scope isolation (pass session cwd from global MCP hosts like DeepSeek Harness)." },
                     "limit": { "type": "integer", "description": "Maximum items to return" }
-                },
-                "anyOf": [{"required":["query"]}, {"required":["task_id"]}, {"required":["list_tasks"]}]
+                }
             }
         },
         {
@@ -911,6 +910,10 @@ fn partition_candidates(
             continue;
         }
         let status = item.status.as_deref().unwrap_or_default();
+        if status.eq_ignore_ascii_case("deleted") {
+            excluded_reasons.insert(item.uri.clone(), "deleted");
+            continue;
+        }
         let is_sup = status.eq_ignore_ascii_case("superseded") || is_superseded(&item.snippet);
         let is_exp = respect_ttl_expiry
             && (status.eq_ignore_ascii_case("expired")
@@ -961,9 +964,6 @@ async fn hydrate_candidate_scope(
     respect_ttl_expiry: bool,
     now_ts: i64,
 ) -> std::collections::HashMap<String, String> {
-    if !ctx.scope_isolation_enabled {
-        return std::collections::HashMap::new();
-    }
     let mut uris: Vec<(String, f64)> = Vec::new();
     for item in candidates.iter() {
         let status = item.status.as_deref().unwrap_or_default();
@@ -974,11 +974,8 @@ async fn hydrate_candidate_scope(
                 && (status.eq_ignore_ascii_case("expired")
                     || item.expires_at.is_some_and(|ts| ts <= now_ts)
                     || is_expired(&item.snippet, now_ts)));
-        let has_scope = item.project.is_some()
-            || item.machine.is_some()
-            || item.os.is_some()
-            || item.env.is_some();
-        if !already_excluded && item.score >= min_score && !has_scope {
+        // An indexed hit may still look active after a correction or deletion.
+        if !already_excluded && item.score >= min_score {
             if let Some(existing) = uris.iter_mut().find(|(uri, _)| uri == &item.uri) {
                 existing.1 = existing.1.max(item.score);
             } else {
@@ -994,19 +991,26 @@ async fn hydrate_candidate_scope(
     for (uri, _) in uris {
         let client = client.clone();
         set.spawn(async move {
-            let value = tokio::time::timeout_at(deadline, client.read_content(&uri, "l2"))
-                .await
-                .ok()?
-                .ok()?;
-            let content = extract_content_text(&value);
-            (!content.is_empty()).then_some((uri, content))
+            match tokio::time::timeout_at(deadline, client.read_content(&uri, "l2")).await {
+                Ok(Ok(value)) => Some((uri, Some(extract_content_text(&value)))),
+                Ok(Err(ov_core::ov_client::OvClientError::Api { status: 404, .. })) => Some((uri, None)),
+                _ => None,
+            }
         });
     }
 
     let mut l2_cache = std::collections::HashMap::new();
     while let Some(joined) = set.join_next().await {
-        if let Ok(Some((uri, content))) = joined {
-            l2_cache.insert(uri, content);
+        match joined {
+            Ok(Some((uri, Some(content)))) if !content.is_empty() => {
+                l2_cache.insert(uri, content);
+            }
+            Ok(Some((uri, None))) => {
+                for item in candidates.iter_mut().filter(|item| item.uri == uri) {
+                    item.status = Some("deleted".into());
+                }
+            }
+            _ => {}
         }
     }
 

@@ -2,6 +2,7 @@ import type {
   AgentId,
   AgentStatus,
   CaptureHealth,
+  Correction,
   ApplyReport,
   DreamingRun,
   LayeredContent,
@@ -472,11 +473,6 @@ export const api = {
     return { status: "ok", uri };
   },
 
-  async fsDelete(uri: string, recursive = false): Promise<unknown> {
-    if (isTauriRuntime()) return callTauri("fs_delete", { uri, recursive });
-    return { status: "ok", uri };
-  },
-
   async searchFind(
     query: string,
     targetUri?: string,
@@ -516,15 +512,31 @@ export const api = {
     if (isTauriRuntime()) return callTauri("read_uri_layers", { uri });
     return {
       uri,
+      profile_key: "preview",
       l0: `L0 摘要 (~80 tokens): ${uri} 的核心约束与索引摘要，供 Hook 自动召回快速过滤。`,
       l1: `## L1 概览 (~1.2k tokens)\n\n- 目标 URI: \`${uri}\`\n- 适用范围: 跨 Claude Code / Codex / pi / Antigravity 共享\n- 关键条目: 偏好规范、命名空间边界、回滚快照策略`,
       l2: `# ${uri.split("/").pop() || "Memory"}\n\n这里展示完整的 L2 原文 Markdown，支持在桌面端直接修改并通过 \`POST /api/v1/content/write\` 写回远端并刷新语义索引。`,
     };
   },
 
-  async writeUriContent(uri: string, content: string): Promise<unknown> {
-    if (isTauriRuntime()) return callTauri("write_uri_content", { uri, content });
-    return { status: "ok", uri };
+  async writeUriContent(uri: string, content: string | null, layers?: LayeredContent): Promise<Correction | null> {
+    if (isTauriRuntime()) return callTauri("write_uri_content", {
+      uri, content, original: layers?.l2 ?? null, profileKey: layers?.profile_key ?? null,
+    });
+    return layers ? { uri, snapshot: "preview" } : null;
+  },
+
+  async previewReplacement(original: string, replacement: string): Promise<string> {
+    if (isTauriRuntime()) return callTauri("preview_replacement", { original, replacement });
+    return `---\nstatus: superseded\nsuperseded_by: ${replacement}\n---\n${original}`;
+  },
+
+  async lastCorrection(): Promise<Correction | null> {
+    return isTauriRuntime() ? callTauri("last_correction") : null;
+  },
+
+  async undoCorrection({ uri, snapshot }: Correction): Promise<void> {
+    if (isTauriRuntime()) return callTauri("undo_correction", { uri, snapshot });
   },
 
   async listRecallEvents(agentFilter?: string): Promise<RecallEvent[]> {

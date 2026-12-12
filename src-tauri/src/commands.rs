@@ -1,3 +1,4 @@
+use ov_core::correction::{self, Correction};
 use ov_core::adapters::wsl::inject_wsl_home;
 use ov_core::adapters::{AdapterRegistry, AgentStatus, ConnectOptions};
 use ov_core::dreaming::db::{DesktopDb, DreamingRun, RecallEvent, RecallHitRecord};
@@ -15,6 +16,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayeredContent {
+    pub profile_key: String,
     pub uri: String,
     pub l0: String,
     pub l1: String,
@@ -174,15 +176,6 @@ pub async fn fs_mkdir(uri: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn fs_delete(uri: String, recursive: bool) -> Result<Value, String> {
-    let client = OvClient::from_local_config().map_err(|e| e.to_string())?;
-    client
-        .delete_fs(&uri, recursive)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 pub async fn search_find(
     query: String,
     target_uri: Option<String>,
@@ -207,16 +200,41 @@ pub async fn read_uri_layers(uri: String) -> Result<LayeredContent, String> {
     let l2 = extract_text(Some(
         client.read_content(&uri, "l2").await.map_err(|e| e.to_string())?,
     ));
-    Ok(LayeredContent { uri, l0, l1, l2 })
+    Ok(LayeredContent { profile_key: client.profile_key(), uri, l0, l1, l2 })
 }
 
 #[tauri::command]
-pub async fn write_uri_content(uri: String, content: String) -> Result<Value, String> {
+pub async fn write_uri_content(
+    uri: String, content: Option<String>, original: Option<String>, profile_key: Option<String>,
+) -> Result<Option<Correction>, String> {
     let client = OvClient::from_local_config().map_err(|e| e.to_string())?;
-    client
-        .write_content(&uri, &content)
-        .await
-        .map_err(|e| e.to_string())
+    if original.is_some() && profile_key != Some(client.profile_key()) {
+        return Err("连接已切换，请重新读取记忆".into());
+    }
+    let policy = PolicyStore::load_or_init().map_err(|e| e.to_string())?;
+    correction::apply(&DesktopDb::open_default()?, &client, &policy, &uri,
+                      original.as_deref(), content.as_deref()).await
+}
+
+#[tauri::command]
+pub fn preview_replacement(original: String, replacement: String) -> Result<String, String> {
+    if !replacement.starts_with("viking://") || replacement.ends_with('/') {
+        return Err("请指定有效的替代条目 URI".into());
+    }
+    Ok(ov_core::provenance::stamp_superseded_by(&original, &replacement, "desktop"))
+}
+
+#[tauri::command]
+pub fn last_correction() -> Result<Option<Correction>, String> {
+    let client = OvClient::from_local_config().map_err(|e| e.to_string())?;
+    correction::last(&DesktopDb::open_default()?, &client)
+}
+
+#[tauri::command]
+pub async fn undo_correction(uri: String, snapshot: String) -> Result<(), String> {
+    let client = OvClient::from_local_config().map_err(|e| e.to_string())?;
+    let policy = PolicyStore::load_or_init().map_err(|e| e.to_string())?;
+    correction::undo(&DesktopDb::open_default()?, &client, &policy, &uri, &snapshot).await
 }
 
 #[tauri::command]

@@ -2241,3 +2241,43 @@ async fn handoffs_select_a_single_task_across_checkouts_and_flag_revision_drift(
         &policy, &client, None, b.path()).await.unwrap();
     assert!(!generic.contains("other work") && !generic.contains("PR-43"));
 }
+
+#[tokio::test]
+async fn corrections_prevent_stale_edits_and_restore_only_the_selected_memory() {
+    use ov_core::correction::{apply, last, undo};
+    const OLD: &str = "viking://~/memories/preferences/old.md";
+    const NEW: &str = "viking://~/memories/preferences/new.md";
+    let state = Arc::new(Mutex::new(MockState {
+        files: HashMap::from([(OLD.into(), "old".into()), (NEW.into(), "new".into())]),
+        recall_results: Some(json!([{"uri":OLD, "score":0.99, "os":current_os_label(), "status":"active"}, {"uri":NEW, "score":0.91}])),
+        ..Default::default()
+    }));
+    let url = start_mock_openviking_server(state.clone()).await;
+    let client = test_client(&url, "shared");
+    let policy = PolicyConfig::default();
+    let db = DesktopDb::open_in_memory().unwrap();
+    assert!(apply(&db, &client, &policy, OLD, Some("stale"), None).await.is_err());
+    assert!(apply(&db, &client, &policy, OLD, None, Some("duplicate")).await.is_err());
+    assert!(state.lock().unwrap().snapshots.is_empty());
+    let marked = ov_core::provenance::stamp_superseded_by("old", NEW, "desktop");
+    let edit = apply(&db, &client, &policy, OLD, Some("old"), Some(&marked)).await.unwrap().unwrap();
+    assert!(last(&db, &test_client(&url, "other")).unwrap().is_none());
+    let request = json!({"name":"recall","arguments":{"query":"decision","target_uri":"viking://~/memories/preferences/"}});
+    let output = mcp::call_tool(AgentId::Pi, &request, &policy, &client, None).await.unwrap();
+    assert!(output.contains(NEW) && !output.contains(OLD));
+    state.lock().unwrap().files.insert(OLD.into(), "another edit".into());
+    assert!(undo(&db, &client, &policy, OLD, &edit.snapshot).await.is_err());
+    state.lock().unwrap().files.insert(OLD.into(), marked);
+    state.lock().unwrap().files.insert(NEW.into(), "changed independently".into());
+    undo(&db, &client, &policy, OLD, &edit.snapshot).await.unwrap();
+    assert_eq!(state.lock().unwrap().files[OLD], "old");
+    assert_eq!(state.lock().unwrap().files[NEW], "changed independently");
+    let deletion = apply(&db, &client, &policy, OLD, Some("old"), None).await.unwrap().unwrap();
+    assert!(!state.lock().unwrap().files.contains_key(OLD));
+    state.lock().unwrap().fail_read_uri = Some((OLD, "404 Not Found"));
+    let output = mcp::call_tool(AgentId::Codex, &request, &policy, &client, None).await.unwrap();
+    assert!(output.contains(NEW) && !output.contains(OLD));
+    undo(&db, &client, &policy, OLD, &deletion.snapshot).await.unwrap();
+    assert_eq!(state.lock().unwrap().files[OLD], "old");
+    assert!(last(&db, &client).unwrap().is_none());
+}

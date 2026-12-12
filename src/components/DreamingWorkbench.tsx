@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   Check,
-  CheckCheck,
   Edit3,
   History,
   Pin,
@@ -222,20 +221,6 @@ export function DreamingWorkbench({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [selected, visibleChanges, editedText, acceptedCount]);
 
-  const handleAcceptLowRisk = async () => {
-    setBusy(true);
-    try {
-      for (const c of visibleChanges) {
-        if (c.risk_level === "low" && c.status === "pending") {
-          await onUpdateDecision(c.id, "accepted");
-        }
-      }
-      setBanner("已批量暂存所有低风险项（Low Risk），点击右上角“提交已批准”才会写入远端。");
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleApply = async () => {
     setBusy(true);
     setBanner(null);
@@ -262,7 +247,7 @@ export function DreamingWorkbench({
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-indigo-400" />
-            <h1 className="text-sm font-semibold text-zinc-100">Dreaming 审核台</h1>
+            <h1 className="text-sm font-semibold text-zinc-100">收件箱整理与历史建议</h1>
           </div>
           <span className="text-[11px] text-zinc-500 font-mono">
             快捷键: J/K 切换 · A 批准 · X 拒绝 · E 编辑终稿 · ⌘↵ 提交
@@ -283,7 +268,7 @@ export function DreamingWorkbench({
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-surface-2 hover:bg-surface-3 border border-border-subtle text-xs text-zinc-200"
           >
             <Play className="w-3.5 h-3.5 text-indigo-400" />
-            立即整理
+            手动整理收件箱
           </button>
 
           <button
@@ -292,15 +277,6 @@ export function DreamingWorkbench({
           >
             <History className="w-3.5 h-3.5" />
             历史与回滚 ({runs.length})
-          </button>
-
-          <button
-            disabled={busy}
-            onClick={handleAcceptLowRisk}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-surface-2 hover:bg-surface-3 border border-border-subtle text-xs text-emerald-300"
-          >
-            <CheckCheck className="w-3.5 h-3.5" />
-            批量批准安全项
           </button>
 
           <button
@@ -469,7 +445,7 @@ export function DreamingWorkbench({
           })}
           {visibleChanges.length === 0 && (
             <div className="p-8 text-center text-xs text-zinc-500">
-              当前队列已清空，点击“立即整理”扫描远端记忆。
+              当前队列已清空，点击“手动整理收件箱”扫描远端记忆。
             </div>
           )}
         </div>

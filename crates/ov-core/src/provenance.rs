@@ -323,12 +323,16 @@ pub(crate) fn render_frontmatter(yaml: Option<&str>, body: &str, next: &MemoryPr
 
 /// Mark an older memory as superseded by a newer URI, preserving full causal lineage.
 pub fn stamp_superseded(raw: &str, superseded_by_uri: &str) -> String {
+    stamp_superseded_by(raw, superseded_by_uri, "dreaming")
+}
+
+pub fn stamp_superseded_by(raw: &str, superseded_by_uri: &str, actor: &str) -> String {
     let (existing_opt, _) = parse_frontmatter(raw);
-    let mut prov = existing_opt.unwrap_or_else(|| MemoryProvenance::new("dreaming", "shared", false, 0.5));
+    let mut prov = existing_opt.unwrap_or_else(|| MemoryProvenance::new(actor, "shared", false, 0.0));
     prov.status = "superseded".to_string();
     prov.superseded_by = Some(superseded_by_uri.to_string());
     prov.updated_at = Utc::now().to_rfc3339();
-    prov.updated_by = "dreaming:supersede".to_string();
+    prov.updated_by = format!("{actor}:supersede");
     render_with_provenance(raw, &prov)
 }
 

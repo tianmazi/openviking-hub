@@ -1,8 +1,6 @@
 import {
-  Activity,
   Bot,
   FolderTree,
-  GitPullRequestDraft,
   Search,
   Server,
   Settings2,
@@ -11,7 +9,7 @@ import {
 } from "lucide-react";
 import type { ProfileStore, ServerStatus } from "../types/openviking";
 
-export type NavTab = "agents" | "explorer" | "dreaming" | "events" | "policy";
+export type NavTab = "agents" | "explorer" | "dreaming" | "events" | "policy" | "tree";
 
 interface SidebarProps {
   activeTab: NavTab;
@@ -22,7 +20,6 @@ interface SidebarProps {
   onManageProfiles: () => void;
   mode: "normal" | "readonly" | "private";
   onMode: (mode: SidebarProps["mode"]) => void;
-  pendingDreamCount: number;
   connectedAgentsCount: number;
   totalAgentsCount: number;
   maxRecallTokens: number;
@@ -38,7 +35,6 @@ export function Sidebar({
   onManageProfiles,
   mode,
   onMode,
-  pendingDreamCount,
   connectedAgentsCount,
   totalAgentsCount,
   maxRecallTokens,
@@ -50,14 +46,11 @@ export function Sidebar({
     /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
   const shortcutLabel = isMac ? "⌘K" : "Ctrl+K";
 
-  // 3-state semantic top ambient rim: Privacy (amber) > Pending Dreaming (indigo) > Online (emerald) / Offline (rose)
   const rimGradient = !captureEnabled
     ? "from-amber-400/75 via-amber-500/25 to-transparent"
     : !serverStatus?.reachable
       ? "from-rose-400/70 via-rose-500/20 to-transparent"
-      : pendingDreamCount > 0
-        ? "from-indigo-400/80 via-violet-400/30 to-transparent"
-        : "from-emerald-400/65 via-sky-400/25 to-transparent";
+      : "from-emerald-400/65 via-sky-400/25 to-transparent";
 
   const agentRatio =
     totalAgentsCount > 0 ? Math.max(12, Math.round((connectedAgentsCount / totalAgentsCount) * 100)) : 0;
@@ -71,18 +64,10 @@ export function Sidebar({
     id: NavTab;
     label: string;
     icon: typeof Bot;
-    badge?: number;
   }> = [
-    { id: "agents", label: "本地 Agent 接入", icon: Bot },
-    { id: "explorer", label: "viking:// 记忆浏览器", icon: FolderTree },
-    {
-      id: "dreaming",
-      label: "Dreaming 审核台",
-      icon: GitPullRequestDraft,
-      badge: pendingDreamCount > 0 ? pendingDreamCount : undefined,
-    },
-    { id: "events", label: "实时召回事件流", icon: Activity },
-    { id: "policy", label: "记忆策略中心", icon: Sliders },
+    { id: "agents", label: "连接", icon: Bot },
+    { id: "explorer", label: "记忆", icon: FolderTree },
+    { id: "policy", label: "设置", icon: Sliders },
   ];
 
   return (
@@ -185,11 +170,6 @@ export function Sidebar({
                   <Icon className={`w-4 h-4 ${active ? "text-indigo-300" : "text-zinc-500"}`} />
                   {item.label}
                 </span>
-                {item.badge !== undefined && (
-                  <span className="px-1.5 py-0.5 text-[10px] font-mono rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                    {item.badge}
-                  </span>
-                )}
               </button>
             );
           })}
@@ -200,14 +180,14 @@ export function Sidebar({
         {/* Compact Optical Memory Status Vial */}
         <button
           type="button"
-          onClick={() => onSelectTab("events")}
+          onClick={() => onSelectTab("agents")}
           className="w-full text-left p-2.5 rounded-xl bg-surface-2/70 hover:bg-surface-2 border border-border-subtle transition-colors space-y-2"
-          title="点击打开实时召回事件流与 Context Inspector"
+          title="查看连接与同步记录"
         >
           <div className="flex items-center justify-between text-[10px]">
             <span className="inline-flex items-center gap-1 text-zinc-400 font-medium">
               <Sparkles className="w-3 h-3 text-indigo-400" />
-              记忆控制面状态
+              Agent 连接状态
             </span>
             <span className="font-mono text-zinc-300">
               {connectedAgentsCount}/{totalAgentsCount || 4} Agents
@@ -244,7 +224,7 @@ export function Sidebar({
           </div>
           <div className="flex items-center justify-between font-mono text-[10px] text-zinc-500">
             <span>预算 {maxRecallTokens} tok</span>
-            <span>{pendingDreamCount > 0 ? `${pendingDreamCount} 待审提案` : "队列清空"}</span>
+
           </div>
         </button>
 

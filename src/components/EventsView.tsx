@@ -14,12 +14,10 @@ import {
 } from "lucide-react";
 import { api } from "../lib/tauri";
 import type {
-  AgentStatus,
   RecallEvent,
   RecallHitRecord,
   ServerStatus,
 } from "../types/openviking";
-import { MemoryFlowCanvas } from "./MemoryFlowCanvas";
 
 const AGENT_FILTERS = [
   { id: "", label: "全部 Agent" },
@@ -63,6 +61,7 @@ const REASON_META: Record<string, { label: string; cls: string }> = {
     label: "非本机/系统不匹配",
     cls: "bg-rose-500/15 text-rose-300 border border-rose-500/25",
   },
+  deleted: { label: "已删除", cls: "text-zinc-400" },
   wrong_project: { label: "其他项目", cls: "text-amber-400" },
   wrong_environment: { label: "环境不匹配", cls: "text-amber-400" },
   cross_project_demoted: {
@@ -91,12 +90,7 @@ const REASON_META: Record<string, { label: string; cls: string }> = {
   },
 };
 
-interface EventsViewProps {
-  agents: AgentStatus[];
-  captureEnabled: boolean;
-}
-
-export function EventsView({ agents, captureEnabled }: EventsViewProps) {
+export function EventsView() {
   const [agentFilter, setAgentFilter] = useState("");
   const [events, setEvents] = useState<RecallEvent[]>([]);
   const [status, setStatus] = useState<ServerStatus | null>(null);
@@ -184,14 +178,6 @@ export function EventsView({ agents, captureEnabled }: EventsViewProps) {
           刷新
         </button>
       </div>
-
-      {/* Live Animated Data-Flow Beam Canvas */}
-      <MemoryFlowCanvas
-        agents={agents}
-        events={events}
-        captureEnabled={captureEnabled}
-        serverReachable={status?.reachable ?? false}
-      />
 
       {/* Observer & Runtime Telemetry Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">

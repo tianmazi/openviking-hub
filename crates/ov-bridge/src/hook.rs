@@ -115,7 +115,9 @@ pub(crate) async fn execute_hook(
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let route = resolve_route_for_agent(policy, &cwd, Some(agent));
     let peer = project_peer(&route);
-    if route.is_fallback_inbox && matches!(event, "session-start" | "user-prompt-submit" | "pre-invocation") {
+    if (route.is_fallback_inbox || is_foreign_agent_private_uri(policy, agent, &route.target_resource_uri))
+        && matches!(event, "session-start" | "user-prompt-submit" | "pre-invocation")
+    {
         return if event == "session-start" {
             "未识别当前项目，已暂停项目记忆注入。请在设置中映射工作目录，或配置 RESOURCE_POLICY.md。".into()
         } else {

@@ -46,22 +46,18 @@ export default function App() {
 
   const bootstrap = async () => {
     try {
-      const [st, profs, ags, wsl, pol, chgs, rns] = await Promise.all([
+      const [st, profs, ags, wsl, pol] = await Promise.all([
         api.getServerStatus(),
         api.getProfiles(),
         api.detectAgents(),
         api.detectWsl(),
         api.getPolicy(),
-        api.listPendingChanges(),
-        api.listDreamingRuns(),
       ]);
       setServerStatus(st);
       setProfiles(profs);
       setAgents(ags);
       setWslDistros(wsl);
       setPolicy(pol);
-      setChanges(chgs);
-      setRuns(rns);
     } catch (e) {
       pushToast("error", `初始化状态失败：${String(e)}`);
     }
@@ -91,19 +87,14 @@ export default function App() {
 
   const handleSaveProfiles = async (next: ProfileStore) => {
     setSwitchingProfile(true);
+    setActiveTab("agents");
     setChanges([]);
     setRuns([]);
     try {
       await api.saveProfiles(next);
       setProfiles(next);
-      const [st, chgs, rns] = await Promise.all([
-        api.getServerStatus(),
-        api.listPendingChanges(),
-        api.listDreamingRuns(),
-      ]);
+      const st = await api.getServerStatus();
       setServerStatus(st);
-      setChanges(chgs);
-      setRuns(rns);
       pushToast(
         st.reachable ? "success" : "info",
         st.reachable
@@ -161,8 +152,7 @@ export default function App() {
       await api.triggerDreaming();
       setChanges(await api.listPendingChanges());
       setRuns(await api.listDreamingRuns());
-      setActiveTab("dreaming");
-      pushToast("success", "Dreaming 分析完成，新提案已进入审核台。");
+      pushToast("success", "收件箱整理完成，可查看建议。");
     } catch (e) {
       pushToast("error", `Dreaming 运行失败：${String(e)}`);
     }
@@ -205,12 +195,22 @@ export default function App() {
     }
   };
 
-  const pendingDreamCount = changes.filter((c) => c.status === "pending").length;
+  useEffect(() => {
+    if (activeTab !== "dreaming" || switchingProfile) return;
+    let current = true;
+    void Promise.all([api.listPendingChanges(), api.listDreamingRuns()]).then(([items, history]) => {
+      if (current) {
+        setChanges(items);
+        setRuns(history);
+      }
+    }).catch(e => { if (current) pushToast("error", String(e)); });
+    return () => { current = false; };
+  }, [activeTab, switchingProfile, profiles]);
 
   return (
     <div className="h-screen w-screen flex bg-surface-0 text-zinc-100 overflow-hidden">
       <Sidebar
-        activeTab={activeTab}
+        activeTab={["tree", "dreaming", "events"].includes(activeTab) ? "policy" : activeTab}
         onSelectTab={setActiveTab}
         serverStatus={serverStatus}
         profiles={profiles}
@@ -218,7 +218,6 @@ export default function App() {
         onManageProfiles={() => setProfileModalOpen(true)}
         mode={policy?.global.privacy_mode ? "private" : policy?.global.capture_enabled ? "normal" : "readonly"}
         onMode={mode => void setMode(mode === "private", mode === "private" ? undefined : mode === "normal")}
-        pendingDreamCount={pendingDreamCount}
         connectedAgentsCount={agents.filter((a) => a.connected).length}
         totalAgentsCount={agents.length}
         maxRecallTokens={policy?.budget.max_recall_tokens ?? 2000}
@@ -260,7 +259,11 @@ export default function App() {
           </div>
         )}
 
-        <main className="flex-1 min-h-0 overflow-hidden">
+        <main key={profiles?.active} className="flex-1 min-h-0 overflow-hidden flex flex-col">
+          {["tree", "dreaming", "events"].includes(activeTab) && (
+            <button className="text-left px-5 py-2 text-xs text-indigo-300" onClick={() => setActiveTab("policy")}>← 返回设置</button>
+          )}
+          <div className="flex-1 min-h-0">
           {activeTab === "agents" && (
             <AgentsView
               agents={agents}
@@ -276,8 +279,11 @@ export default function App() {
               onNotify={pushToast}
             />
           )}
-          {activeTab === "explorer" && (
+          {(activeTab === "explorer" || activeTab === "tree") && (
+            policy?.global.privacy_mode ? <p className="p-6 text-sm text-amber-300">隐私模式已暂停记忆读取。</p> :
             <ExplorerView
+              advanced={activeTab === "tree"}
+              readOnly={!policy?.global.capture_enabled}
               defaultVisibility={policy?.global.default_visibility ?? "private"}
               inboxUri={policy?.routing.inbox_uri ?? "viking://~/resources/inbox/"}
             />
@@ -294,13 +300,11 @@ export default function App() {
             />
           )}
           {activeTab === "events" && (
-            <EventsView
-              agents={agents}
-              captureEnabled={Boolean(policy?.global.capture_enabled && !policy.global.privacy_mode)}
-            />
+            <EventsView />
           )}
           {activeTab === "policy" && policy && (
             <PolicyView
+              onAdvanced={setActiveTab}
               policy={policy}
               onSave={async (next) => {
                 const saved = await api.savePolicy(next);
@@ -309,6 +313,7 @@ export default function App() {
               }}
             />
           )}
+          </div>
         </main>
       </div>
 
@@ -316,7 +321,6 @@ export default function App() {
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         onSelectTab={setActiveTab}
-        onTriggerDreaming={handleTriggerDreaming}
         onTogglePrivacy={handleTogglePrivacy}
       />
 

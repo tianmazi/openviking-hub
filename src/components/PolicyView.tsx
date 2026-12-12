@@ -10,6 +10,7 @@ import type {
 
 interface PolicyViewProps {
   policy: PolicyConfig;
+  onAdvanced: (tab: "tree" | "events" | "dreaming") => void;
   onSave: (next: PolicyConfig) => Promise<void>;
 }
 
@@ -21,7 +22,7 @@ const AGENT_LABELS: Record<AgentId, string> = {
   "deepseek-harness": "DeepSeek Harness (dsh)",
 };
 
-export function PolicyView({ policy, onSave }: PolicyViewProps) {
+export function PolicyView({ policy, onSave, onAdvanced }: PolicyViewProps) {
   const [draft, setDraft] = useState<PolicyConfig>(policy);
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
@@ -92,7 +93,7 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
     <div className="h-full overflow-y-auto p-6 pb-20 space-y-6 relative">
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-lg font-semibold text-zinc-100">内置记忆治理策略中心</h1>
+          <h1 className="text-lg font-semibold text-zinc-100">设置</h1>
           <p className="text-xs text-zinc-400 mt-1">
             配置项目路由与记忆预算（落盘于{" "}
             <code className="font-mono text-zinc-300">~/.openviking/policy.toml</code>）。
@@ -108,6 +109,13 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
         </button>
       </div>
 
+      <div className="flex items-center flex-wrap gap-4 text-xs text-indigo-300">
+        <span className="text-zinc-400">高级</span>
+        <button onClick={() => onAdvanced("tree")}>URI 目录</button>
+        <button onClick={() => onAdvanced("events")}>召回记录</button>
+        <button onClick={() => onAdvanced("dreaming")}>手动整理与历史快照</button>
+      </div>
+
       {msg && (
         <div className="px-3.5 py-2.5 rounded-lg bg-indigo-500/10 border border-indigo-500/25 text-xs text-indigo-200">
           {msg}
@@ -118,7 +126,7 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
         <div className="flex items-center justify-between gap-4">
           <div>
             <label className="text-sm font-semibold text-zinc-100 block">
-              会话归档阈值（Token，0 表示每轮立即归档）
+              会话提交阈值（Token，0 表示每轮立即提交）
             </label>
             <p className="text-xs text-zinc-400 mt-0.5">
               达到该阈值或触发 PreCompact / SessionEnd 时自动提交远端抽取记忆。

@@ -13,9 +13,12 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../lib/tauri";
-import type { ContextLayer, LayeredContent, VisibilityScope } from "../types/openviking";
+import { computeLineDiff } from "../lib/diff";
+import type { Correction, ContextLayer, LayeredContent, VisibilityScope } from "../types/openviking";
 
 interface ExplorerViewProps {
+  advanced: boolean;
+  readOnly: boolean;
   defaultVisibility?: VisibilityScope;
   inboxUri?: string;
 }
@@ -42,6 +45,7 @@ function relativeDisplayPath(uri: string, baseUri: string): string {
 }
 
 export function ExplorerView({
+  advanced, readOnly,
   defaultVisibility = "private",
   inboxUri = "viking://~/resources/inbox/",
 }: ExplorerViewProps) {
@@ -86,6 +90,16 @@ export function ExplorerView({
   const [activeLayer, setActiveLayer] = useState<ContextLayer>("l2");
   const [draftL2, setDraftL2] = useState("");
   const [saving, setSaving] = useState(false);
+  const [replacement, setReplacement] = useState("");
+  const [review, setReview] = useState<"edit" | "delete" | null>(null);
+  const [undo, setUndo] = useState<Correction | null>(null);
+  const [confirmUndo, setConfirmUndo] = useState(false);
+  const diff = useMemo(() => review && layers
+    ? computeLineDiff(layers.l2, review === "delete" ? "" : draftL2) : [], [review, layers, draftL2]);
+
+  useEffect(() => {
+    void api.lastCorrection().then(setUndo).catch(e => setSaveError(String(e)));
+  }, []);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [newFileName, setNewFileName] = useState("");
@@ -109,6 +123,11 @@ export function ExplorerView({
   const loadList = async (uri: string) => {
     const reqId = ++listReqIdRef.current;
     setSubmittedSearch(null);
+    if (!advanced) {
+      setEntries([]);
+      setListError(null);
+      return;
+    }
     setListError(null);
     setMissingDir(false);
     try {
@@ -154,6 +173,9 @@ export function ExplorerView({
 
   useEffect(() => {
     const reqId = ++readReqIdRef.current;
+    setReview(null);
+    setReplacement("");
+    setConfirmUndo(false);
     if (!selectedUri) {
       setLoadedUri(null);
       setLayers(null);
@@ -191,24 +213,56 @@ export function ExplorerView({
   }, [selectedUri, refreshNonce]);
 
   const canSaveL2 =
-    Boolean(selectedUri) && loadedUri === selectedUri && !loadingLayer && !loadError && !saving;
+    !readOnly && Boolean(selectedUri) && loadedUri === selectedUri && !loadingLayer && !loadError && !saving;
 
   const handleSave = async () => {
-    if (!selectedUri || loadedUri !== selectedUri || loadingLayer || loadError) return;
-    const targetUri = selectedUri;
+    if (!canSaveL2 || !layers || !selectedUri || !review) return;
+    const reqId = readReqIdRef.current;
     setSaving(true);
     setSaveError(null);
     try {
-      await api.writeUriContent(targetUri, draftL2);
-      if (loadedUri === targetUri) {
-        setLayers((prev) => (prev ? { ...prev, l2: draftL2 } : prev));
-        setSavedNotice("已写回远端并触发语义索引刷新");
+      const result = await api.writeUriContent(selectedUri, review === "delete" ? null : draftL2, layers);
+      setUndo(result);
+      if (reqId !== readReqIdRef.current) return;
+      if (review === "delete") {
+        setEntries(list => list.filter(entry => entry.uri !== selectedUri));
+        setSelectedUri(null);
+      } else {
+        setLayers({ ...layers, l2: draftL2 });
+        setSavedNotice("已保存修改，搜索索引可能稍后更新。");
       }
+      setReview(null);
     } catch (err) {
-      setSaveError(`保存失败（可重试）：${String(err)}`);
+      setSaveError(String(err));
+      setReview(null);
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleUndo = async () => {
+    if (!undo) return;
+    setSaving(true);
+    try {
+      await api.undoCorrection(undo);
+      setSelectedUri(undo.uri);
+      setRefreshNonce(n => n + 1);
+      setUndo(null);
+      setConfirmUndo(false);
+      if (advanced) await loadList(scopeUri);
+    } catch (e) { setSaveError(String(e)); }
+    finally { setSaving(false); }
+  };
+
+  const prepareReplacement = async () => {
+    if (!layers || !replacement.trim() || selectedUri === replacement.trim()) return;
+    const req = readReqIdRef.current;
+    try {
+      const next = await api.previewReplacement(layers.l2, replacement.trim());
+      if (readReqIdRef.current !== req) return;
+      setDraftL2(next);
+      setReview("edit");
+    } catch (e) { setSaveError(String(e)); }
   };
 
   const runSearch = async (query: string, targetScope: string) => {
@@ -219,6 +273,7 @@ export function ExplorerView({
       const found = await api.searchFind(query, targetScope);
       if (listReqIdRef.current !== reqId) return;
       setEntries(found);
+      if (!isDirtyL2) setSelectedUri(found[0]?.uri ?? null);
     } catch (err) {
       if (listReqIdRef.current !== reqId) return;
       setListError(`搜索失败：${String(err)}`);
@@ -268,21 +323,16 @@ export function ExplorerView({
     if (!clean) return;
     const file = clean.endsWith(".md") ? clean : `${clean}.md`;
     const target = `${scopeUri.replace(/\/+$/, "")}/${file}`;
-    await api.writeUriContent(target, `# ${file.replace(/\.md$/, "")}\n\n`);
+    try {
+      await api.writeUriContent(target, `# ${file.replace(/\.md$/, "")}\n\n`);
+    } catch (err) {
+      setListError(String(err));
+      return;
+    }
     setNewFileName("");
     setShowNewInput(false);
     await loadList(scopeUri);
     setSelectedUri(target);
-  };
-
-  const handleDelete = async (uri: string) => {
-    await api.fsDelete(uri, false);
-    if (selectedUri === uri) {
-      setSelectedUri(null);
-      setLayers(null);
-      setDraftL2("");
-    }
-    await loadList(scopeUri);
   };
 
   return (
@@ -291,14 +341,14 @@ export function ExplorerView({
       <div className="w-80 shrink-0 border-r border-border-subtle bg-surface-1/60 flex flex-col">
         <div className="p-3 border-b border-border-subtle space-y-2.5">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-zinc-200">viking:// 虚拟文件系统</span>
-            <button
+            <span className="text-xs font-semibold text-zinc-200">{advanced ? "URI 目录" : "搜索记忆"}</span>
+            {advanced && !readOnly && <button
               onClick={() => setShowNewInput((v) => !v)}
               className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-surface-2 hover:bg-surface-3 border border-border-subtle text-[11px] text-zinc-300"
             >
               <FilePlus2 className="w-3 h-3 text-indigo-400" />
               新建
-            </button>
+            </button>}
           </div>
 
           <div className="flex gap-1.5">
@@ -318,7 +368,7 @@ export function ExplorerView({
             </button>
           </div>
 
-          {showNewInput && (
+          {showNewInput && !readOnly && (
             <div className="flex gap-1.5">
               <input
                 autoFocus
@@ -344,6 +394,7 @@ export function ExplorerView({
                 onClick={() => {
                   setSearchQuery("");
                   setSubmittedSearch(null);
+                  setSelectedUri(null);
                   setActiveRootId(s.id);
                   setDirStack([]);
                   if (scopeUri === s.uri) {
@@ -364,7 +415,7 @@ export function ExplorerView({
             ))}
           </div>
 
-          <div className="flex items-center gap-1.5 pt-0.5">
+          {advanced && <div className="flex items-center gap-1.5 pt-0.5">
             <button
               onClick={handleGoUp}
               disabled={!canGoUp}
@@ -387,7 +438,7 @@ export function ExplorerView({
             >
               <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
             </button>
-          </div>
+          </div>}
           {listError && (
             <div className="px-2 py-1.5 rounded-md bg-rose-500/10 border border-rose-500/25 text-[10px] text-rose-300">
               {listError}
@@ -436,15 +487,6 @@ export function ExplorerView({
                     )}
                   </div>
                 </button>
-                {!item.isDir && (
-                  <button
-                    onClick={() => void handleDelete(item.uri)}
-                    className="opacity-0 group-hover:opacity-100 p-0.5 text-zinc-500 hover:text-rose-400 transition-opacity shrink-0"
-                    title="删除条目"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                  </button>
-                )}
               </div>
             );
           })}
@@ -454,7 +496,7 @@ export function ExplorerView({
               <div className="font-mono text-[10px] text-zinc-500 break-all">{scopeUri}</div>
               <button
                 type="button"
-                disabled={initializingDir}
+                disabled={initializingDir || readOnly}
                 onClick={() => void handleInitDirectory()}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-[11px] font-medium text-white"
               >
@@ -465,20 +507,20 @@ export function ExplorerView({
           )}
           {!missingDir && !listError && entries.length === 0 && (
             <div className="p-6 text-center text-xs text-zinc-500">
-              {submittedSearch !== null ? "未找到匹配条目" : "当前目录为空"}
+              {submittedSearch !== null ? "未找到匹配条目" : advanced ? "当前目录为空" : "选择范围，输入关键词查找决定或偏好。"}
             </div>
           )}
         </div>
       </div>
 
       {/* Right L0 / L1 / L2 Inspector & Editor */}
-      <div className="flex-1 flex flex-col bg-surface-0">
+      <div className="flex-1 min-w-0 flex flex-col bg-surface-0">
         <div className="px-5 py-3 border-b border-border-subtle flex items-center justify-between gap-4">
           <div className="font-mono text-xs text-zinc-300 truncate">
             {selectedUri ?? "请选择左侧条目"}
           </div>
           <div className="flex items-center gap-2">
-            <div className="inline-flex rounded-lg bg-surface-1 p-0.5 border border-border-subtle">
+            {advanced && <div className="inline-flex rounded-lg bg-surface-1 p-0.5 border border-border-subtle">
               {(["l0", "l1", "l2"] as ContextLayer[]).map((layer) => (
                 <button
                   key={layer}
@@ -492,15 +534,15 @@ export function ExplorerView({
                   {layer}
                 </button>
               ))}
-            </div>
-            {activeLayer === "l2" && (
+            </div>}
+            {!readOnly && !review && activeLayer === "l2" && (
               <button
-                onClick={handleSave}
-                disabled={!canSaveL2}
+                onClick={() => setReview("edit")}
+                disabled={!canSaveL2 || !isDirtyL2}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white disabled:opacity-50"
               >
                 <Save className="w-3.5 h-3.5" />
-                {saving ? "保存中..." : loadingLayer ? "加载中..." : "保存 L2"}
+                {saving ? "保存中..." : loadingLayer ? "加载中..." : "预览修改"}
               </button>
             )}
           </div>
@@ -515,6 +557,7 @@ export function ExplorerView({
           {saveError && (
             <div className="mb-3 px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/25 text-xs text-amber-200">
               {saveError}
+              <button className="ml-2 underline" onClick={() => setRefreshNonce(n => n + 1)}>放弃草稿并重新读取</button>
             </div>
           )}
           {savedNotice && (
@@ -522,8 +565,47 @@ export function ExplorerView({
               {savedNotice}
             </div>
           )}
-          {activeLayer === "l2" ? (
+          {undo && !readOnly && (
+            <div className="mb-3 text-xs text-indigo-300 break-all">
+              <button disabled={saving || isDirtyL2 || Boolean(review)} onClick={() => setConfirmUndo(!confirmUndo)}>
+                撤销上次修改 · {undo.uri}
+              </button>
+              {confirmUndo && <p className="mt-2">仅恢复此条目至快照 {undo.snapshot}
+                <button className="ml-3 underline" disabled={saving || isDirtyL2 || Boolean(review)} onClick={handleUndo}>确认恢复</button>
+              </p>}
+            </div>
+          )}
+          {layers && selectedUri === loadedUri && activeLayer === "l2" && (
+            <div className="mb-3 space-y-2 text-xs text-zinc-400 break-all">
+              <p>来源 {layers.l2.match(/^source_agent: (.+)$/m)?.[1] ?? "未记录"} · {layers.uri}</p>
+              {!readOnly && !review && <div className="flex items-center flex-wrap gap-3">
+                <input className="flex-1 rounded bg-surface-2 p-2" value={replacement}
+                  placeholder="替代条目的 viking:// URI" onChange={e => setReplacement(e.target.value)} />
+                <button className="text-indigo-300 disabled:opacity-40" disabled={!canSaveL2 || isDirtyL2 ||
+                  !replacement.trim().startsWith("viking://") || selectedUri === replacement.trim()}
+                  onClick={prepareReplacement}>标记为已替代</button>
+                <button className="inline-flex items-center gap-1 text-rose-300 disabled:opacity-40"
+                  disabled={!canSaveL2 || isDirtyL2} onClick={() => setReview("delete")}><Trash2 className="w-3 h-3" />删除</button>
+              </div>}
+            </div>
+          )}
+          {review ? (
+            <div className="text-xs">
+              <p className="mb-3 text-amber-200 break-all">仅{review === "delete" ? "删除" : "修改"} {selectedUri}。共享此记忆的 Agent 将受到影响。提交前创建快照。</p>
+              <div className="flex gap-4 mb-3">
+                <button disabled={!canSaveL2} className="text-amber-300" onClick={handleSave}>
+                  {review === "delete" ? "确认删除" : "确认修改"}
+                </button>
+                <button disabled={saving} onClick={() => setReview(null)}>返回编辑</button>
+              </div>
+              {diff.map((line, i) => <pre key={i} className={`whitespace-pre-wrap break-all ${line.type === "add"
+                ? "text-emerald-300" : line.type === "remove" ? "text-rose-300" : "text-zinc-500"}`}>
+                {line.type === "add" ? "+ " : line.type === "remove" ? "- " : "  "}{line.text}
+              </pre>)}
+            </div>
+          ) : activeLayer === "l2" ? (
             <textarea
+              readOnly={readOnly}
               value={draftL2}
               disabled={!selectedUri || loadedUri !== selectedUri || loadingLayer || Boolean(loadError)}
               onChange={(e) => setDraftL2(e.target.value)}

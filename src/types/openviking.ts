@@ -169,7 +169,13 @@ export interface PolicyConfig {
   };
 }
 
+export interface Correction {
+  uri: string;
+  snapshot: string;
+}
+
 export interface LayeredContent {
+  profile_key: string;
   uri: string;
   l0: string;
   l1: string;
