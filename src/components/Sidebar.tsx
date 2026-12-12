@@ -6,8 +6,6 @@ import {
   Search,
   Server,
   Settings2,
-  ShieldAlert,
-  ShieldCheck,
   Sliders,
   Sparkles,
 } from "lucide-react";
@@ -22,8 +20,8 @@ interface SidebarProps {
   profiles: ProfileStore | null;
   onSwitchProfile: (name: string) => void;
   onManageProfiles: () => void;
-  captureEnabled: boolean;
-  onTogglePrivacy: () => void;
+  mode: "normal" | "readonly" | "private";
+  onMode: (mode: SidebarProps["mode"]) => void;
   pendingDreamCount: number;
   connectedAgentsCount: number;
   totalAgentsCount: number;
@@ -38,14 +36,15 @@ export function Sidebar({
   profiles,
   onSwitchProfile,
   onManageProfiles,
-  captureEnabled,
-  onTogglePrivacy,
+  mode,
+  onMode,
   pendingDreamCount,
   connectedAgentsCount,
   totalAgentsCount,
   maxRecallTokens,
   onOpenPalette,
 }: SidebarProps) {
+  const captureEnabled = mode === "normal";
   const isMac =
     typeof navigator !== "undefined" &&
     /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
@@ -249,24 +248,12 @@ export function Sidebar({
           </div>
         </button>
 
-        <button
-          onClick={onTogglePrivacy}
-          className={`w-full flex items-center justify-between px-3 py-2 rounded-lg border text-xs transition-colors ${
-            captureEnabled
-              ? "bg-surface-2 border-border-subtle text-zinc-300 hover:bg-surface-3"
-              : "bg-amber-500/15 border-amber-500/30 text-amber-200 shadow-[inset_0_1px_0_rgba(251,191,36,0.18)]"
-          }`}
-        >
-          <span className="flex items-center gap-2 font-medium">
-            {captureEnabled ? (
-              <ShieldCheck className="w-4 h-4 text-emerald-400" />
-            ) : (
-              <ShieldAlert className="w-4 h-4 text-amber-400" />
-            )}
-            {captureEnabled ? "自动捕获已开启" : "隐私模式（只读）"}
-          </span>
-          <span className="text-[10px] text-zinc-500">切换</span>
-        </button>
+        <select aria-label="记忆访问模式" value={mode} onChange={e => onMode(e.target.value as SidebarProps["mode"])}
+          className="w-full rounded-lg bg-surface-2 p-2 text-xs text-zinc-200">
+          <option value="normal">正常（自动捕获）</option>
+          <option value="readonly">只读（允许远端查询）</option>
+          <option value="private">隐私（暂停远端访问）</option>
+        </select>
       </div>
     </aside>
   );

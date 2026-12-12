@@ -43,7 +43,7 @@ async fn local_hook(event: &str, agent: AgentId, payload: &Value) -> anyhow::Res
         Err(error) => { eprintln!("OpenViking local database: {error}"); None }
     };
     let result = execute_hook(event, agent, payload, &policy, &client, db.as_ref()).await;
-    if policy.global.capture_enabled && matches!(event, "stop" | "pre-compact" | "session-end" | "session-start")
+    if policy.global.can_write() && matches!(event, "stop" | "pre-compact" | "session-end" | "session-start")
         && db.as_ref().is_some_and(|db| match db.has_capture_work(&client.profile_key()) {
             Ok(ready) => ready,
             Err(error) => { eprintln!("OpenViking capture queue: {error}"); false }
@@ -95,6 +95,10 @@ pub(crate) async fn execute_hook(
     client: &OvClient,
     db: Option<&DesktopDb>,
 ) -> String {
+    // Still process transcript boundaries so skipped turns never enter a later upload.
+    if policy.global.privacy_mode && !matches!(event, "stop" | "pre-compact" | "session-end") {
+        return String::new();
+    }
     let start = Instant::now();
     let budget = policy.budget.resolve_for(agent);
     let respect_ttl_expiry = policy.lifecycle.archival.respect_ttl_expiry;
@@ -244,7 +248,7 @@ pub(crate) async fn execute_hook(
                 return String::new();
             };
             let search_query = build_session_aware_query(
-                prompt, payload, agent, db.filter(|_| policy.global.capture_enabled),
+                prompt, payload, agent, db.filter(|_| policy.global.can_write()),
             );
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
             let mut candidates = match find_scopes(
@@ -261,7 +265,6 @@ pub(crate) async fn execute_hook(
             ).await;
             evt.target_uri = hits.iter().find(|h| h.injected).map(|h| h.memory_uri.clone());
             recall_hits = hits;
-            evt.query = Some(prompt.chars().take(120).collect());
             evt.layer = Some(layer);
             evt.tokens_used = (text.len() / 4) as i64;
             text
@@ -269,7 +272,7 @@ pub(crate) async fn execute_hook(
         "stop" | "pre-compact" | "session-end" => {
             evt.event_type = "hook_stop".to_string();
             evt.target_uri = Some(route.target_memory_uri);
-            evt.blocked_by_privacy = !policy.global.capture_enabled;
+            evt.blocked_by_privacy = !policy.global.can_write();
             if evt.blocked_by_privacy {
                 evt.layer = None;
                 let (session, messages) = collect(payload);

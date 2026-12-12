@@ -33,7 +33,7 @@ pub fn run() {
             let privacy_item = MenuItem::with_id(
                 app,
                 "toggle_privacy",
-                "切换隐私模式（暂停捕获）",
+                "切换隐私模式（暂停所有记忆访问）",
                 true,
                 None::<&str>,
             )?;
@@ -58,11 +58,10 @@ pub fn run() {
                         }
                     }
                     "toggle_privacy" => {
-                        if let Ok(mut policy) = PolicyStore::load_or_init() {
-                            policy.global.capture_enabled = !policy.global.capture_enabled;
-                            let _ = PolicyStore::save(&policy);
-                            let _ =
-                                app.emit("policy://privacy-changed", policy.global.capture_enabled);
+                        if let Ok(policy) = PolicyStore::load_or_init() {
+                            if commands::set_memory_mode(!policy.global.privacy_mode, None).is_ok() {
+                                let _ = app.emit("policy://privacy-changed", ());
+                            }
                         }
                     }
                     "run_dreaming" => {
@@ -73,6 +72,7 @@ pub fn run() {
                                 DesktopDb::open_default(),
                                 PolicyStore::load_or_init(),
                             ) {
+                                if !policy.global.can_write() { return; }
                                 if let Ok((run, staged)) =
                                     run_dreaming(&client, &db, &policy, "tray_manual").await
                                 {
@@ -122,7 +122,7 @@ pub fn run() {
                         continue;
                     };
                     let dreaming = &policy.lifecycle.dreaming;
-                    if !dreaming.enabled || dreaming.trigger == DreamingTrigger::Manual {
+                    if !policy.global.can_write() || !dreaming.enabled || dreaming.trigger == DreamingTrigger::Manual {
                         continue;
                     }
                     let (Ok(client), Ok(db)) =
@@ -189,7 +189,7 @@ pub fn run() {
             commands::import_legacy_memory,
             commands::get_policy,
             commands::save_policy,
-            commands::toggle_privacy_mode,
+            commands::set_memory_mode,
             commands::fs_ls,
             commands::fs_mkdir,
             commands::fs_delete,

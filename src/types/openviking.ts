@@ -95,6 +95,7 @@ export interface PolicyConfig {
   schema_version: number;
   global: {
     capture_enabled: boolean;
+    privacy_mode: boolean;
     capture_commit_tokens: number;
     active_profile: string;
     default_visibility: VisibilityScope;

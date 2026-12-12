@@ -69,6 +69,13 @@ export default function App() {
 
   useEffect(() => {
     void bootstrap();
+    const changes = "__TAURI_INTERNALS__" in window
+      ? import("@tauri-apps/api/event").then(({ listen }) =>
+          listen("policy://privacy-changed", async () => {
+            setPolicy(await api.getPolicy());
+            setServerStatus(await api.getServerStatus());
+          }))
+      : undefined;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -76,7 +83,10 @@ export default function App() {
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      void changes?.then(unlisten => unlisten());
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, []);
 
   const handleSaveProfiles = async (next: ProfileStore) => {
@@ -110,16 +120,15 @@ export default function App() {
     await handleSaveProfiles({ ...profiles, active: name });
   };
 
-  const handleTogglePrivacy = async () => {
-    if (!policy) return;
-    const nextEnabled = !policy.global.capture_enabled;
-    const updated = await api.togglePrivacyMode(nextEnabled);
-    setPolicy(updated);
-    pushToast(
-      "info",
-      nextEnabled ? "已恢复自动记忆捕获" : "已切换至隐私模式（只读，拦截所有自动写入）",
-    );
+  const setMode = async (privacy: boolean, capture?: boolean) => {
+    try {
+      setPolicy(await api.setMemoryMode(privacy, capture));
+      setServerStatus(await api.getServerStatus());
+    } catch (e) {
+      pushToast("error", String(e));
+    }
   };
+  const handleTogglePrivacy = () => setMode(!policy?.global.privacy_mode);
 
   const handleConnectAgent = async (id: AgentId, writeRules: boolean, projectDir?: string) => {
     const updated = await api.connectAgent(id, writeRules, projectDir);
@@ -207,8 +216,8 @@ export default function App() {
         profiles={profiles}
         onSwitchProfile={handleSwitchProfile}
         onManageProfiles={() => setProfileModalOpen(true)}
-        captureEnabled={policy?.global.capture_enabled ?? true}
-        onTogglePrivacy={handleTogglePrivacy}
+        mode={policy?.global.privacy_mode ? "private" : policy?.global.capture_enabled ? "normal" : "readonly"}
+        onMode={mode => void setMode(mode === "private", mode === "private" ? undefined : mode === "normal")}
         pendingDreamCount={pendingDreamCount}
         connectedAgentsCount={agents.filter((a) => a.connected).length}
         totalAgentsCount={agents.length}
@@ -218,7 +227,7 @@ export default function App() {
 
       <div className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
         {/* First-run / Offline Quick-Setup Banner */}
-        {serverStatus && !serverStatus.reachable && (
+        {serverStatus && !policy?.global.privacy_mode && !serverStatus.reachable && (
           <div className="px-5 py-2.5 bg-rose-500/10 border-b border-rose-500/25 flex items-center justify-between gap-3 text-xs">
             <div className="flex items-center gap-2 text-rose-200">
               <WifiOff className="w-4 h-4 text-rose-400 shrink-0" />
@@ -236,17 +245,17 @@ export default function App() {
         )}
 
         {/* Privacy Mode Top Reminder */}
-        {policy && !policy.global.capture_enabled && (
+        {policy && (policy.global.privacy_mode || !policy.global.capture_enabled) && (
           <div className="px-5 py-1.5 bg-amber-500/10 border-b border-amber-500/20 flex items-center justify-between text-[11px] text-amber-200">
             <span className="flex items-center gap-1.5">
               <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
-              当前处于隐私模式：所有本地 Agent 仅可只读召回，自动捕获与记忆写入已暂停。
+              {policy.global.privacy_mode ? "隐私模式：已暂停远端记忆读写与自动整理。" : "只读模式：暂停写入，检索时仍向服务器发送查询。"}
             </span>
             <button
-              onClick={() => void handleTogglePrivacy()}
+              onClick={() => void setMode(false, policy.global.privacy_mode ? undefined : true)}
               className="underline hover:text-amber-100"
             >
-              恢复捕获
+              {policy.global.privacy_mode ? "退出隐私模式" : "恢复捕获"}
             </button>
           </div>
         )}
@@ -287,7 +296,7 @@ export default function App() {
           {activeTab === "events" && (
             <EventsView
               agents={agents}
-              captureEnabled={policy?.global.capture_enabled ?? true}
+              captureEnabled={Boolean(policy?.global.capture_enabled && !policy.global.privacy_mode)}
             />
           )}
           {activeTab === "policy" && policy && (

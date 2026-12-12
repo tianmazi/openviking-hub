@@ -45,6 +45,7 @@ let previewPolicy: PolicyConfig = {
   schema_version: 1,
   global: {
     capture_enabled: true,
+    privacy_mode: false,
     capture_commit_tokens: 0,
     active_profile: "default",
     default_visibility: "private",
@@ -383,13 +384,13 @@ export const api = {
     return policy;
   },
 
-  async togglePrivacyMode(captureEnabled: boolean): Promise<PolicyConfig> {
+  async setMemoryMode(privacyMode: boolean, captureEnabled?: boolean): Promise<PolicyConfig> {
     if (isTauriRuntime()) {
-      return callTauri("toggle_privacy_mode", { captureEnabled });
+      return callTauri("set_memory_mode", { privacyMode, captureEnabled });
     }
     previewPolicy = {
       ...previewPolicy,
-      global: { ...previewPolicy.global, capture_enabled: captureEnabled },
+      global: { ...previewPolicy.global, privacy_mode: privacyMode, capture_enabled: captureEnabled ?? previewPolicy.global.capture_enabled },
     };
     return previewPolicy;
   },

@@ -203,6 +203,9 @@ pub(crate) async fn call_tool_in_workspace(
     db: Option<&DesktopDb>,
     cwd: &Path,
 ) -> Result<String, String> {
+    if policy.global.privacy_mode {
+        return Err("Privacy mode: memory access is paused".into());
+    }
     let start = Instant::now();
     let name = params
         .get("name")
@@ -273,7 +276,7 @@ pub(crate) async fn call_tool_in_workspace(
                     id: Uuid::new_v4().to_string(),
                     agent_id: agent.as_str().to_string(),
                     event_type: "recall".to_string(),
-                    query: Some(query.to_string()),
+                    query: None,
                     target_uri: hits.iter().find(|h| h.injected).map(|h| h.memory_uri.clone()),
                     layer: Some(layer),
                     tokens_used: approx_tokens,
@@ -366,7 +369,7 @@ pub(crate) async fn call_tool_in_workspace(
                     local_signals.join(", ")
                 ));
             }
-            if !policy.global.capture_enabled {
+            if !policy.global.can_write() {
                 if let Some(db) = db {
                     let evt = RecallEvent {
                         id: Uuid::new_v4().to_string(),
@@ -383,7 +386,7 @@ pub(crate) async fn call_tool_in_workspace(
                     let _ = db.record_event_for_profile(&client.profile_key(), &evt);
                 }
                 return Ok(
-                    "Privacy Mode is enabled in OpenViking Desktop; memory write skipped."
+                    "Read-only mode is enabled in OpenViking Desktop; memory write skipped."
                         .to_string(),
                 );
             }

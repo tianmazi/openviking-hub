@@ -34,6 +34,9 @@ pub async fn test_connection(
     account: Option<String>,
     user: Option<String>,
 ) -> Result<ServerStatus, String> {
+    if get_policy()?.global.privacy_mode {
+        return Err("隐私模式下已暂停连接测试".into());
+    }
     let cfg = OvCliConfig {
         url,
         api_key,
@@ -66,8 +69,8 @@ pub fn get_capture_health() -> Result<ov_core::capture::CaptureHealth, String> {
 #[tauri::command]
 pub async fn sync_capture_now() -> Result<ov_core::capture::CaptureHealth, String> {
     let policy = PolicyStore::load_or_init().map_err(|e| e.to_string())?;
-    if !policy.global.capture_enabled {
-        return Err("Privacy Mode is enabled; capture sync is paused.".to_string());
+    if !policy.global.can_write() {
+        return Err("当前模式已暂停同步。".to_string());
     }
     let client = ov_core::ov_client::OvClient::from_local_config().map_err(|e| e.to_string())?;
     let db = DesktopDb::open_default()?;
@@ -144,9 +147,12 @@ pub fn save_policy(policy: PolicyConfig) -> Result<PolicyConfig, String> {
 }
 
 #[tauri::command]
-pub fn toggle_privacy_mode(capture_enabled: bool) -> Result<PolicyConfig, String> {
+pub fn set_memory_mode(privacy_mode: bool, capture_enabled: Option<bool>) -> Result<PolicyConfig, String> {
     let mut policy = PolicyStore::load_or_init().map_err(|e| e.to_string())?;
-    policy.global.capture_enabled = capture_enabled;
+    policy.global.privacy_mode = privacy_mode;
+    if let Some(enabled) = capture_enabled {
+        policy.global.capture_enabled = enabled;
+    }
     PolicyStore::save(&policy).map_err(|e| e.to_string())?;
     Ok(policy)
 }
@@ -231,6 +237,9 @@ pub async fn trigger_dreaming() -> Result<(DreamingRun, Vec<PendingMemoryChange>
     let client = OvClient::from_local_config().map_err(|e| e.to_string())?;
     let db = DesktopDb::open_default()?;
     let policy = PolicyStore::load_or_init().map_err(|e| e.to_string())?;
+    if !policy.global.can_write() {
+        return Err("当前模式已暂停记忆整理".into());
+    }
     engine_run(&client, &db, &policy, "manual").await
 }
 
@@ -268,6 +277,7 @@ pub async fn apply_accepted_changes() -> Result<ApplyReport, String> {
     let client = OvClient::from_local_config().map_err(|e| e.to_string())?;
     let db = DesktopDb::open_default()?;
     let policy = PolicyStore::load_or_init().map_err(|e| e.to_string())?;
+    client.check_access(true).map_err(|e| e.to_string())?;
     engine_apply(&client, &db, &policy).await
 }
 
@@ -275,6 +285,7 @@ pub async fn apply_accepted_changes() -> Result<ApplyReport, String> {
 pub async fn rollback_dreaming_run(run_id: String) -> Result<Value, String> {
     let client = OvClient::from_local_config().map_err(|e| e.to_string())?;
     let db = DesktopDb::open_default()?;
+    client.check_access(true).map_err(|e| e.to_string())?;
     engine_rollback(&client, &db, &run_id).await
 }
 

@@ -140,6 +140,7 @@ pub struct OvClient {
     base_url: String,
     profile_key: String,
     http: Client,
+    local_policy: bool,
 }
 
 static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
@@ -346,12 +347,27 @@ impl OvClient {
             base_url,
             profile_key,
             http,
+            local_policy: false,
         })
     }
 
     pub fn from_local_config() -> Result<Self, OvClientError> {
         let cfg = Self::load_cli_config()?;
-        Self::new(&cfg)
+        let mut client = Self::new(&cfg)?;
+        client.local_policy = true;
+        Ok(client)
+    }
+
+    // A tray change also applies to the next request of an already running sync worker.
+    pub fn check_access(&self, write: bool) -> Result<(), OvClientError> {
+        if self.local_policy {
+            let policy = crate::policy::store::PolicyStore::load_or_init()
+                .map_err(|e| OvClientError::Config(e.to_string()))?.global;
+            if policy.privacy_mode || (write && !policy.can_write()) {
+                return Err(OvClientError::Config("当前记忆模式已暂停此操作".into()));
+            }
+        }
+        Ok(())
     }
 
     pub fn base_url(&self) -> &str {
@@ -365,6 +381,10 @@ impl OvClient {
     /// Check `/health`, `/api/v1/system/status`, and `/api/v1/observer/system`.
     pub async fn status(&self) -> ServerStatus {
         let start = std::time::Instant::now();
+        if let Err(error) = self.check_access(false) {
+            return ServerStatus { reachable: false, latency_ms: 0, url: self.base_url.clone(),
+                system_status: None, observer: None, error: Some(error.to_string()) };
+        }
         let health_url = format!("{}/health", self.base_url);
         match self.http.get(&health_url).send().await {
             Ok(resp) if resp.status().is_success() => {
@@ -427,6 +447,7 @@ impl OvClient {
     }
 
     pub async fn delete_fs(&self, uri: &str, recursive: bool) -> Result<Value, OvClientError> {
+        self.check_access(true)?;
         let url = format!("{}/api/v1/fs", self.base_url);
         let resp = self
             .http
@@ -571,12 +592,14 @@ impl OvClient {
 
     async fn get_json(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, OvClientError> {
         let url = format!("{}{}", self.base_url, path);
+        self.check_access(false)?;
         let resp = self.http.get(&url).query(query).send().await?;
         self.parse_envelope(resp).await
     }
 
     async fn post_json<T: Serialize>(&self, path: &str, body: &T) -> Result<Value, OvClientError> {
         let url = format!("{}{}", self.base_url, path);
+        self.check_access(!path.starts_with("/api/v1/search/"))?;
         let resp = self.http.post(&url).json(body).send().await?;
         self.parse_envelope(resp).await
     }

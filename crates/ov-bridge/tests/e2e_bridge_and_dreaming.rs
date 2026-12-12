@@ -27,6 +27,7 @@ const CLAUDE_PRIVATE_URI: &str = "viking://agent/claude-code/memories/private.md
 
 #[derive(Default)]
 struct MockState {
+    requests: usize,
     writes: usize,
     fail_snapshot: bool,
     fail_post_snapshot: bool,
@@ -75,6 +76,7 @@ async fn start_mock_openviking_server(state: Arc<Mutex<MockState>>) -> String {
                 if socket.read_line(&mut first_line).await.unwrap() == 0 {
                     return;
                 }
+                st.lock().unwrap().requests += 1;
                 let mut parts = first_line.split_whitespace();
                 let method = parts.next().unwrap();
                 let full_path = parts.next().unwrap();
@@ -2130,4 +2132,32 @@ async fn e2e_deepseek_harness_mcp_routes_by_explicit_cwd_argument() {
     let guard = state.lock().unwrap();
     assert!(guard.scoped_searches.iter().any(|r| r["target_uri"] == RESOURCE));
     assert!(guard.scoped_searches.iter().any(|r| r["target_uri"] == format!("viking://~/peers/{peer}/memories/")));
+}
+
+#[tokio::test]
+async fn private_turn_never_reaches_server_or_later_capture() {
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let url = start_mock_openviking_server(state.clone()).await;
+    let client = test_client(&url, "work");
+    let db = DesktopDb::open_in_memory().unwrap();
+    let mut policy = PolicyConfig::default();
+    policy.global.privacy_mode = true;
+    let agent = AgentId::Codex;
+    let mut input = json!({"session_id":"same","prompt":"private text",
+        "messages":[{"id":"one","role":"user","content":"private text"}]});
+    for event in ["session-start", "user-prompt-submit", "stop"] {
+        assert!(hook::execute_hook(event, agent, &input, &policy, &client, Some(&db)).await.is_empty());
+    }
+    for name in ["recall", "remember", "read_uri", "list_uri"] {
+        let params = json!({"name":name,"arguments":{"uri":"viking://~/memories/",
+            "query":"private text","content":"private text"}});
+        let err = mcp::call_tool(agent, &params, &policy, &client, Some(&db)).await.unwrap_err();
+        assert!(err.contains("Privacy mode"));
+    }
+    assert_eq!(state.lock().unwrap().requests, 0);
+    policy.global.privacy_mode = false;
+    input["messages"].as_array_mut().unwrap().push(json!({"id":"two","role":"user","content":"public"}));
+    hook::execute_hook("stop", agent, &input, &policy, &client, Some(&db)).await;
+    ov_core::capture::sync_capture(&db, &client, 0, false).await.unwrap();
+    assert_eq!(state.lock().unwrap().session_messages, ["public"]);
 }
