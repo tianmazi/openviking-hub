@@ -99,7 +99,20 @@ pub struct CaptureHealth {
     pub sent: i64,
     pub uncertain_sessions: i64,
     pub extraction_tasks: Vec<(String, String)>,
+    pub traces: Vec<CaptureTrace>,
     pub last_error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CaptureTrace {
+    pub session_key: String,
+    pub agent: String,
+    pub resource_uri: String,
+    pub remote_id: Option<String>,
+    pub delivery: String,
+    pub task_id: Option<String>,
+    pub extraction: Option<String>,
+    pub messages: i64,
 }
 
 #[derive(Debug)]
@@ -261,7 +274,22 @@ impl DesktopDb {
         let mut stmt = conn.prepare("SELECT task_id,status FROM capture_tasks WHERE profile_key=?1 ORDER BY rowid DESC LIMIT 50").map_err(|e| e.to_string())?;
         let tasks = stmt.query_map([profile], |r| Ok((r.get(0)?,r.get(1)?))).map_err(|e| e.to_string())?;
         let extraction_tasks = tasks.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?;
-        Ok(CaptureHealth {pending,sent,uncertain_sessions,extraction_tasks,last_error})
+        // A session can commit more than once. Only associate tasks returned for this batch.
+        let mut stmt = conn.prepare(
+            "SELECT o.session_key, s.agent, s.resource_uri, s.remote_id,
+                    CASE WHEN s.state='unknown' AND o.state IN ('pending','sent') THEN 'unknown' ELSE o.state END,
+                    o.task_id, t.status, COUNT(*)
+             FROM capture_outbox o
+             JOIN capture_sessions s ON s.profile_key=o.profile_key AND s.session_key=o.session_key
+             LEFT JOIN capture_tasks t ON t.profile_key=o.profile_key AND t.task_id=o.task_id
+             WHERE o.profile_key=?1 AND o.state!='skipped'
+             GROUP BY o.session_key, o.state, o.task_id ORDER BY MAX(o.seq) DESC LIMIT 50"
+        ).map_err(|e| e.to_string())?;
+        let traces = stmt.query_map([profile], |r| Ok(CaptureTrace {
+            session_key: r.get(0)?, agent: r.get(1)?, resource_uri: r.get(2)?, remote_id: r.get(3)?,
+            delivery: r.get(4)?, task_id: r.get(5)?, extraction: r.get(6)?, messages: r.get(7)?,
+        })).map_err(|e| e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?;
+        Ok(CaptureHealth {pending,sent,uncertain_sessions,extraction_tasks,traces,last_error})
     }
 }
 
@@ -394,8 +422,8 @@ pub async fn sync_capture(db: &DesktopDb, client: &OvClient, threshold: u64, rec
                 let task = text(&result,&["task_id"]);
                 let mut conn = db.lock_conn()?;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
-                tx.execute("UPDATE capture_outbox SET state='committed',content='' WHERE profile_key=?1 AND session_key=?2 AND state='sent'",
-                    params![profile,session.key]).map_err(|e| e.to_string())?;
+                tx.execute("UPDATE capture_outbox SET state='committed',content='',task_id=?3 WHERE profile_key=?1 AND session_key=?2 AND state='sent'",
+                    params![profile,session.key,task]).map_err(|e| e.to_string())?;
                 if let Some(task_id) = &task {
                     tx.execute("INSERT OR IGNORE INTO capture_tasks(profile_key,task_id) VALUES (?1,?2)",
                         params![profile,task_id]).map_err(|e| e.to_string())?;

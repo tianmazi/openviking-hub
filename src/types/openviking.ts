@@ -55,6 +55,16 @@ export interface CaptureHealth {
   sent: number;
   uncertain_sessions: number;
   extraction_tasks: [string, string][];
+  traces: {
+    session_key: string;
+    agent: string;
+    resource_uri: string;
+    remote_id: string | null;
+    delivery: string;
+    task_id: string | null;
+    extraction: string | null;
+    messages: number;
+  }[];
   last_error: string | null;
 }
 

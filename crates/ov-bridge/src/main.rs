@@ -77,7 +77,15 @@ async fn main() -> anyhow::Result<()> {
             if doctor && !policy.global.privacy_mode {
                 ov_core::capture::refresh_extraction_tasks(&db,&client).await.map_err(anyhow::Error::msg)?;
             }
+            let cfg = OvClient::load_cli_config()?;
+            let route = ov_core::policy::router::resolve_route(&policy, &std::env::current_dir()?);
             let mut out = serde_json::json!({
+                "account": cfg.account,
+                "user": cfg.user,
+                "project_peer": ov_core::policy::router::project_peer(&route),
+                "project": route.project_slug,
+                "resource_uri": route.target_resource_uri,
+                "route_source": route.matched_source,
                 "capture_queue": db.capture_health(&client.profile_key()).map_err(anyhow::Error::msg)?,
                 "profile": client.profile_key(),
                 "server_url": client.base_url(),

@@ -123,16 +123,32 @@ export function AgentsView({
 
       <section className="rounded-xl bg-surface-1 border border-border-subtle p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="space-y-1">
-          <h3 className="text-xs font-semibold text-zinc-200">当前 Profile · 记忆同步队列</h3>
+          <h3 className="text-xs font-semibold text-zinc-200">当前连接 · 记忆同步队列</h3>
+          <p className="text-[11px] text-zinc-400">在两端项目目录运行 <code>ov-bridge doctor</code>，核对服务、账号、资源目录与项目标识。</p>
           {captureHealth ? (
             <>
               <p className="text-xs text-zinc-300 font-mono">
-                待发送 {captureHealth.pending} · 已发送待归档 {captureHealth.sent} · 待核对会话 {captureHealth.uncertain_sessions}
+                已入队待发送 {captureHealth.pending} · 服务端已接收待提交 {captureHealth.sent} · 待核对会话 {captureHealth.uncertain_sessions}
               </p>
               <p className="text-[11px] text-zinc-400">
                 最近记录的提取任务：{captureHealth.extraction_tasks.length} · 完成{" "}
                 {captureHealth.extraction_tasks.filter(([, status]) => status === "completed").length}
               </p>
+              <details className="text-xs text-zinc-400">
+                <summary className="cursor-pointer text-indigo-300">会话与提取记录</summary>
+                {captureHealth.traces.length === 0 && <p>暂无发送记录</p>}
+                {captureHealth.traces.map((row, i) => (
+                  <div key={i} className="py-2 space-y-1 break-all border-b border-border-subtle">
+                    <p>{row.agent} · {row.resource_uri} · {row.messages} 条 · {({
+                      pending: "已入队", sent: "已接收，待提交", committed: "已提交",
+                      rejected: "服务端拒收", unknown: "送达状态待核对",
+                    } as Record<string, string>)[row.delivery] ?? row.delivery}</p>
+                    <p>本地 {row.session_key} · 远端 {row.remote_id ?? "无法追溯"}</p>
+                    {row.delivery === "committed" && <p>提取任务 {row.task_id ?? "无法追溯"} · {row.extraction ?? "结果未知"}</p>}
+                  </div>
+                ))}
+                <p className="mt-2">提取完成后，在设置的召回记录中核对命中与注入。缺少关联标识时无法追溯到具体记忆。</p>
+              </details>
               {captureHealth.last_error && (
                 <p className="text-[11px] text-rose-400">{captureHealth.last_error}</p>
               )}

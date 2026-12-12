@@ -782,7 +782,14 @@ async fn e2e_hook_outputs_and_stop_capture() {
     assert_eq!(db.capture_health(&client.profile_key()).unwrap().extraction_tasks,
         vec![("capture-task".to_string(),"accepted".to_string())]);
     ov_core::capture::refresh_extraction_tasks(&db,&client).await.unwrap();
-    assert_eq!(db.capture_health(&client.profile_key()).unwrap().extraction_tasks[0].1,"completed");
+    let health = db.capture_health(&client.profile_key()).unwrap();
+    let trace = &health.traces[0];
+    assert_eq!(trace.remote_id.as_deref(), Some("e2e-session"));
+    assert_eq!(trace.task_id.as_deref(), Some("capture-task"));
+    assert_eq!(trace.extraction.as_deref(), Some("completed"));
+    assert_eq!(trace.messages, 2);
+    assert_eq!(trace.delivery, "committed");
+    assert!(db.capture_health("other").unwrap().traces.is_empty());
     assert_eq!(hook::hook_stdout("stop", agent, &text).as_deref(), Some("{}"));
     assert_eq!(hook::hook_stdout("stop", AgentId::Antigravity, &text).as_deref(), Some("{}"));
     assert_eq!(db.capture_health(&client.profile_key()).unwrap().pending, 0);
@@ -1010,6 +1017,12 @@ async fn e2e_failed_commit_can_retry_without_replaying_messages() {
         "SELECT COUNT(*) FROM capture_outbox WHERE state='committed' AND content=''", [], |r| r.get(0)
     ).unwrap();
     assert_eq!(committed, 1);
+    conn.execute("UPDATE capture_tasks SET status='failed'", []).unwrap();
+    let health = db.capture_health(&profile).unwrap();
+    assert_eq!(health.traces[0].session_key, "session");
+    assert_eq!(health.traces[0].extraction.as_deref(), Some("failed"));
+    conn.execute("UPDATE capture_outbox SET task_id=NULL", []).unwrap();
+    assert!(db.capture_health(&profile).unwrap().traces[0].extraction.is_none());
 }
 
 #[tokio::test]

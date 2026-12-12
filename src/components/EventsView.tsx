@@ -40,7 +40,7 @@ const REASON_META: Record<string, { label: string; cls: string }> = {
     cls: "bg-emerald-500/15 text-emerald-300 border border-emerald-500/25",
   },
   injected_l1: {
-    label: "已注入 (自动展开 L1)",
+    label: "已注入 (L1)",
     cls: "bg-emerald-500/20 text-emerald-200 border border-emerald-500/35",
   },
   injected_l2: {
@@ -173,7 +173,7 @@ export function EventsView({ agents, captureEnabled }: EventsViewProps) {
         <div>
           <h1 className="text-lg font-semibold text-zinc-100">实时召回事件流与 Context Inspector</h1>
           <p className="text-xs text-zinc-400 mt-0.5">
-            追踪每个 Agent 通过 <code className="font-mono text-indigo-300">ov-bridge</code> 触发的 Recall / Capture；点击任意事件展开召回透视，查看候选 URI、相似度与注入/跳过原因。
+            追踪每个 Agent 通过 <code className="font-mono text-indigo-300">ov-bridge</code> 触发的 Recall / Capture；展开事件可查看检索命中、相似度和跳过原因。已注入仅表示送入上下文，无法确认 Agent 是否采用。
           </p>
         </div>
         <button
