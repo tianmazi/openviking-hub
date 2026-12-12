@@ -4,8 +4,6 @@ import { api } from "../lib/tauri";
 import type {
   AgentId,
   ContextLayer,
-  MemoryCategory,
-  MutabilityMode,
   PolicyConfig,
   VisibilityScope,
 } from "../types/openviking";
@@ -22,15 +20,6 @@ const AGENT_LABELS: Record<AgentId, string> = {
   antigravity: "Antigravity (反重力)",
   "deepseek-harness": "DeepSeek Harness (dsh)",
 };
-
-const CATEGORIES: Array<{ id: MemoryCategory; label: string }> = [
-  { id: "profile", label: "Profile（用户画像）" },
-  { id: "preferences", label: "Preferences（偏好习惯）" },
-  { id: "entities", label: "Entities（项目/实体）" },
-  { id: "events", label: "Events（历史事件）" },
-  { id: "cases", label: "Cases（踩坑案例）" },
-  { id: "patterns", label: "Patterns（复用模式）" },
-];
 
 export function PolicyView({ policy, onSave }: PolicyViewProps) {
   const [draft, setDraft] = useState<PolicyConfig>(policy);
@@ -54,11 +43,6 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
     const score = draft.budget.min_recall_score ?? 0.6;
     if (!Number.isFinite(score) || score < 0 || score > 1) {
       setMsg("保存失败：最低召回相似度门控必须在 0.0 到 1.0 之间。");
-      return;
-    }
-    const penalty = draft.budget.cross_project_penalty ?? 0.25;
-    if (!Number.isFinite(penalty) || penalty < 0 || penalty > 1) {
-      setMsg("保存失败：跨项目降权幅度必须在 0.0 到 1.0 之间。");
       return;
     }
     setSaving(true);
@@ -349,7 +333,7 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
         </div>
       </section>
 
-      {/* 2. Tiered Token Budget + Six-Category Quotas & Mutability */}
+      {/* 2. Recall budget */}
       <section className="rounded-xl bg-surface-1 border border-border-subtle p-5 space-y-5">
         <h2 className="text-sm font-semibold text-zinc-100">2. 分层注入与按 Agent Token 预算</h2>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
@@ -400,7 +384,7 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
           <label className="p-3 rounded-lg bg-surface-2 border border-border-subtle flex items-center justify-between gap-3">
             <div>
               <div className="font-medium text-zinc-200">启用项目 / 机器 / 环境三层召回隔离</div>
-              <div className="text-[11px] text-zinc-400">拦截异机本地记忆，跨项目与跨环境按降权保留处理</div>
+              <div className="text-[11px] text-zinc-400">排除其他项目、设备和明确不匹配的环境</div>
             </div>
             <input
               type="checkbox"
@@ -413,28 +397,6 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
               }
             />
           </label>
-          <div className="p-3 rounded-lg bg-surface-2 border border-border-subtle flex items-center justify-between gap-3">
-            <div>
-              <div className="font-medium text-zinc-200">跨项目召回降权幅度（0.0–1.0）</div>
-              <div className="text-[11px] text-zinc-400">其他项目记忆扣除该分值后参与排序，低于门控则跳过</div>
-            </div>
-            <input
-              type="number"
-              min={0}
-              max={1}
-              step={0.05}
-              value={draft.budget.cross_project_penalty ?? 0.25}
-              onChange={(e) => {
-                const raw = Number(e.target.value);
-                const clamped = Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0;
-                setDraft({
-                  ...draft,
-                  budget: { ...draft.budget, cross_project_penalty: clamped },
-                });
-              }}
-              className="w-20 bg-surface-1 border border-border-subtle rounded px-2 py-1 font-mono text-zinc-200"
-            />
-          </div>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {(Object.keys(AGENT_LABELS) as AgentId[]).map((agentId) => {
@@ -503,59 +465,6 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
           })}
         </div>
 
-        <div className="space-y-2">
-          <div className="text-xs font-medium text-zinc-300">六类记忆独立配额与更新策略</div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
-            {CATEGORIES.map((cat) => (
-              <div
-                key={cat.id}
-                className="p-3 rounded-lg bg-surface-2 border border-border-subtle space-y-2"
-              >
-                <div className="text-[11px] font-medium text-zinc-200">{cat.label}</div>
-                <div className="flex items-center justify-between gap-2">
-                  <input
-                    type="number"
-                    min={50}
-                    step={50}
-                    value={draft.budget.category_quotas[cat.id] ?? 200}
-                    onChange={(e) =>
-                      setDraft({
-                        ...draft,
-                        budget: {
-                          ...draft.budget,
-                          category_quotas: {
-                            ...draft.budget.category_quotas,
-                            [cat.id]: Number(e.target.value),
-                          },
-                        },
-                      })
-                    }
-                    className="w-24 bg-surface-1 border border-border-subtle rounded px-2 py-1 font-mono text-[11px] text-zinc-200"
-                  />
-                  <select
-                    value={draft.lifecycle.category_mutability[cat.id] ?? "immutable"}
-                    onChange={(e) =>
-                      setDraft({
-                        ...draft,
-                        lifecycle: {
-                          ...draft.lifecycle,
-                          category_mutability: {
-                            ...draft.lifecycle.category_mutability,
-                            [cat.id]: e.target.value as MutabilityMode,
-                          },
-                        },
-                      })
-                    }
-                    className="bg-surface-1 border border-border-subtle rounded px-2 py-1 font-mono text-[11px] text-zinc-200"
-                  >
-                    <option value="mutable">mutable（可合并）</option>
-                    <option value="immutable">immutable（仅归档）</option>
-                  </select>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
       </section>
 
       <section className="rounded-xl bg-surface-1 border border-border-subtle p-5 space-y-3 text-xs text-zinc-400">

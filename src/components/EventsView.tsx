@@ -63,6 +63,8 @@ const REASON_META: Record<string, { label: string; cls: string }> = {
     label: "非本机/系统不匹配",
     cls: "bg-rose-500/15 text-rose-300 border border-rose-500/25",
   },
+  wrong_project: { label: "其他项目", cls: "text-amber-400" },
+  wrong_environment: { label: "环境不匹配", cls: "text-amber-400" },
   cross_project_demoted: {
     label: "跨项目降权拦截",
     cls: "bg-indigo-500/15 text-indigo-300 border border-indigo-500/25",

@@ -167,7 +167,7 @@ impl Default for BudgetPolicy {
             AgentBudgetOverride {
                 startup_max_lines: None,
                 startup_max_bytes: None,
-                default_recall_layer: Some(ContextLayer::L1),
+                default_recall_layer: Some(ContextLayer::L0),
                 max_recall_tokens: Some(3000),
             },
         );
@@ -176,7 +176,7 @@ impl Default for BudgetPolicy {
             AgentBudgetOverride {
                 startup_max_lines: None,
                 startup_max_bytes: None,
-                default_recall_layer: Some(ContextLayer::L1),
+                default_recall_layer: Some(ContextLayer::L0),
                 max_recall_tokens: Some(4000),
             },
         );
@@ -185,7 +185,7 @@ impl Default for BudgetPolicy {
             AgentBudgetOverride {
                 startup_max_lines: None,
                 startup_max_bytes: None,
-                default_recall_layer: Some(ContextLayer::L1),
+                default_recall_layer: Some(ContextLayer::L0),
                 max_recall_tokens: Some(3000),
             },
         );

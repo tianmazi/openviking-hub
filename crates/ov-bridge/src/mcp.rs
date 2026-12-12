@@ -113,7 +113,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "recall",
-            "description": "Search shared OpenViking memories and project resources with policy-governed L0/L1/L2 token budgeting and automatic L0->L1 expansion.",
+            "description": "Search shared OpenViking memories and project resources with policy-governed L0/L1/L2 token budgeting. Use read_uri for details.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -231,8 +231,11 @@ pub(crate) async fn call_tool_in_workspace(
                 .and_then(|v| v.as_str())
                 .ok_or("Missing query")?;
             let route = resolve_route_for_agent(policy, &effective_cwd, Some(agent));
-            let ctx = RecallContext::from_policy_route(policy, &route, query);
+            let mut ctx = RecallContext::from_policy_route(policy, &route, query);
             let explicit_uri = args.get("target_uri").and_then(Value::as_str);
+            if let Some(uri) = explicit_uri.filter(|v| !v.trim().is_empty()) {
+                ctx.resource = Some(uri.trim().to_owned());
+            }
             let peer = if explicit_uri.is_none() { project_peer(&route) } else { None };
             let target_uri = explicit_uri.map(|uri| uri.trim().to_owned()).unwrap_or(route.target_resource_uri);
             let target_uri = (!target_uri.is_empty()).then_some(target_uri);
@@ -261,7 +264,7 @@ pub(crate) async fn call_tool_in_workspace(
 
             candidates.retain(|item| !is_foreign_agent_private_uri(policy, agent, &item.uri));
             let (text, layer, hits) = render_recall(
-                client, candidates, &budget, &ctx, &policy.budget.category_quotas,
+                client, candidates, &budget, &ctx,
                 policy.lifecycle.archival.respect_ttl_expiry, limit,
             ).await;
             let wrapped = wrap_ifc_readonly(
@@ -405,7 +408,7 @@ pub(crate) async fn call_tool_in_workspace(
             } else {
                 "shared"
             };
-            let mut prov = MemoryProvenance::new(agent.as_str(), scope_label, verified, 0.85);
+            let mut prov = MemoryProvenance::new(agent.as_str(), scope_label, verified, 0.0);
             prov.project = args
                 .get("project")
                 .and_then(Value::as_str)
@@ -507,7 +510,8 @@ pub(crate) struct RecallContext {
     pub current_machine: Option<String>,
     pub current_env: Option<String>,
     pub scope_isolation_enabled: bool,
-    pub cross_project_penalty: f32,
+    resource: Option<String>,
+    peer: Option<String>,
 }
 
 impl RecallContext {
@@ -519,17 +523,45 @@ impl RecallContext {
             current_machine: (!machine.is_empty()).then(|| machine.to_owned()),
             current_env: detect_query_env(query).map(str::to_owned),
             scope_isolation_enabled: policy.budget.scope_isolation_enabled,
-            cross_project_penalty: policy.budget.cross_project_penalty,
+            resource: (!route.is_fallback_inbox).then(|| route.target_resource_uri.clone()),
+            peer: project_peer(route),
         }
     }
 
-    fn wrong_machine(&self, os: Option<&str>, machine: Option<&str>) -> bool {
-        self.scope_isolation_enabled
-            && (os.is_some_and(|os| {
-                !os.eq_ignore_ascii_case("any") && !os.eq_ignore_ascii_case(&self.current_os)
-            }) || machine.zip(self.current_machine.as_deref()).is_some_and(|(actual, current)| {
-                !actual.eq_ignore_ascii_case(current)
-            }))
+    fn scope_error(&self, uri: &str, project: Option<&str>, os: Option<&str>,
+                   machine: Option<&str>, env: Option<&str>) -> Option<&'static str> {
+        if !self.scope_isolation_enabled {
+            return None;
+        }
+        let mismatch = |value: &str, current: Option<&str>| {
+            !value.eq_ignore_ascii_case("any") && !current.is_some_and(|v| value.eq_ignore_ascii_case(v))
+        };
+        if machine.is_some_and(|v| mismatch(v, self.current_machine.as_deref()))
+            || os.is_some_and(|v| mismatch(v, Some(&self.current_os))) {
+            return Some("wrong_machine");
+        }
+        if project.is_some_and(|v| mismatch(v, self.current_project.as_deref()))
+            || (uri.contains("/resources/projects/") && !self.resource.as_ref().is_some_and(|r| uri.starts_with(r)))
+            || (uri.starts_with("viking://~/peers/project-") && !self.peer.as_ref().is_some_and(|p|
+                uri.starts_with(&format!("viking://~/peers/{p}/")))) {
+            return Some("wrong_project");
+        }
+        if env.zip(self.current_env.as_deref()).is_some_and(|(v, current)| mismatch(v, Some(current))) {
+            return Some("wrong_environment");
+        }
+        None
+    }
+
+    pub(crate) fn content_scope_error(&self, uri: &str, content: &str) -> Option<&'static str> {
+        let (p, _) = parse_frontmatter(content);
+        let p = p.as_ref();
+        self.scope_error(uri, p.and_then(|p| p.project.as_deref()), p.and_then(|p| p.os.as_deref()),
+                         p.and_then(|p| p.machine.as_deref()), p.and_then(|p| p.env.as_deref()))
+    }
+
+    fn candidate_scope_error(&self, item: &RecallCandidate) -> Option<&'static str> {
+        self.scope_error(&item.uri, item.project.as_deref(), item.os.as_deref(),
+                         item.machine.as_deref(), item.env.as_deref())
     }
 }
 
@@ -794,8 +826,8 @@ fn partition_candidates(
     let mut excluded_reasons: std::collections::HashMap<String, &'static str> =
         std::collections::HashMap::new();
     for item in candidates.iter() {
-        if ctx.wrong_machine(item.os.as_deref(), item.machine.as_deref()) {
-            excluded_reasons.insert(item.uri.clone(), "wrong_machine");
+        if let Some(reason) = ctx.candidate_scope_error(item) {
+            excluded_reasons.insert(item.uri.clone(), reason);
             continue;
         }
         let status = item.status.as_deref().unwrap_or_default();
@@ -804,7 +836,7 @@ fn partition_candidates(
             && (status.eq_ignore_ascii_case("expired")
                 || item.expires_at.is_some_and(|ts| ts <= now_ts)
                 || is_expired(&item.snippet, now_ts));
-        if is_sup && excluded_reasons.get(&item.uri) != Some(&"wrong_machine") {
+        if is_sup && !excluded_reasons.contains_key(&item.uri) {
             excluded_reasons.insert(item.uri.clone(), "superseded");
         } else if is_exp {
             excluded_reasons.entry(item.uri.clone()).or_insert("expired");
@@ -814,31 +846,8 @@ fn partition_candidates(
     let ranked_all = rank_candidates(candidates);
     let mut kept = Vec::new();
     let mut dropped = Vec::new();
-    for mut item in ranked_all {
-        let original_score = item.score;
-        let mut reason = excluded_reasons.get(&item.uri).copied();
-        if reason.is_none() && ctx.scope_isolation_enabled {
-            if item.project.as_deref()
-                .zip(ctx.current_project.as_deref())
-                .is_some_and(|(project, current)| !project.eq_ignore_ascii_case(current))
-            {
-                item.score = (item.score - f64::from(ctx.cross_project_penalty)).max(0.0);
-                if original_score >= min_score && item.score < min_score {
-                    reason = Some("cross_project_demoted");
-                }
-            }
-            if item.env.as_deref()
-                .zip(ctx.current_env.as_deref())
-                .is_some_and(|(env, current)| {
-                    !env.eq_ignore_ascii_case("any") && !env.eq_ignore_ascii_case(current)
-                })
-            {
-                item.score = (item.score - 0.20).max(0.0);
-                if original_score >= min_score && item.score < min_score {
-                    reason = reason.or(Some("cross_env_demoted"));
-                }
-            }
-        }
+    for item in ranked_all {
+        let reason = excluded_reasons.get(&item.uri).copied();
         let reason = reason.or((item.score < min_score).then_some("below_min_score"));
         if let Some(reason) = reason {
             dropped.push(RecallHitRecord {
@@ -851,7 +860,6 @@ fn partition_candidates(
             kept.push(item);
         }
     }
-    kept.sort_by(|a, b| b.score.total_cmp(&a.score));
     (kept, dropped)
 }
 
@@ -879,7 +887,7 @@ async fn hydrate_candidate_scope(
     let mut uris: Vec<(String, f64)> = Vec::new();
     for item in candidates.iter() {
         let status = item.status.as_deref().unwrap_or_default();
-        let already_excluded = ctx.wrong_machine(item.os.as_deref(), item.machine.as_deref())
+        let already_excluded = ctx.candidate_scope_error(item).is_some()
             || status.eq_ignore_ascii_case("superseded")
             || is_superseded(&item.snippet)
             || (respect_ttl_expiry
@@ -958,16 +966,12 @@ async fn hydrate_candidate_scope(
     l2_cache
 }
 
-/// Context Assembly II:
-/// 1. Hydrate missing scope metadata, deduplicate by URI, apply scope rules, and rank by adjusted score.
-/// 2. Reserve progressive L1/L2 expansion budget for the top hit BEFORE packing remaining L0 items.
-/// 3. Enforce per-category soft quotas (`category_quotas`) and total budget including formatting & IFC overhead.
+/// Enforce scope and lifecycle before packing results within one shared budget.
 pub(crate) async fn render_recall(
     client: &OvClient,
     mut candidates: Vec<RecallCandidate>,
     budget: &ov_core::policy::model::EffectiveBudget,
     ctx: &RecallContext,
-    category_quotas: &std::collections::HashMap<MemoryCategory, usize>,
     respect_ttl_expiry: bool,
     limit: Option<usize>,
 ) -> (String, String, Vec<RecallHitRecord>) {
@@ -997,13 +1001,7 @@ pub(crate) async fn render_recall(
     let mut top_summary_only = false;
     let detail_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     while let Some(top) = ranked.peek() {
-        let selected = if budget.default_recall_layer == ContextLayer::L0
-            && top.score >= budget.auto_expand_l1_threshold as f64
-        {
-            ContextLayer::L1
-        } else {
-            budget.default_recall_layer
-        };
+        let selected = budget.default_recall_layer;
         if selected != ContextLayer::L0 {
             let fetched = if selected == ContextLayer::L2 {
                 if let Some(cached) = l2_cache.get(&top.uri) {
@@ -1026,12 +1024,8 @@ pub(crate) async fn render_recall(
                 .map(|value| extract_content_text(&value))
             };
             if let Some(content) = fetched {
-                let wrong_machine = ctx.scope_isolation_enabled
-                    && parse_frontmatter(&content).0.is_some_and(|p| {
-                        ctx.wrong_machine(p.os.as_deref(), p.machine.as_deref())
-                    });
-                let exclusion = if wrong_machine {
-                    Some("wrong_machine")
+                let exclusion = if let Some(reason) = ctx.content_scope_error(&top.uri, &content) {
+                    Some(reason)
                 } else if is_superseded(&content) {
                     Some("superseded")
                 } else if respect_ttl_expiry && is_expired(&content, now_ts) {
@@ -1053,7 +1047,7 @@ pub(crate) async fn render_recall(
                 let content = content.trim();
                 if !content.is_empty() {
                     let heading = if selected == ContextLayer::L1 {
-                        "Auto-Expanded L1 Overview"
+                        "L1 Overview"
                     } else {
                         "L2 Detail"
                     };
@@ -1096,8 +1090,6 @@ pub(crate) async fn render_recall(
 
     let mut text = String::new();
     let mut hits = Vec::new();
-    let mut cat_used: std::collections::HashMap<MemoryCategory, usize> =
-        std::collections::HashMap::new();
     let mut injected_count = 0usize;
     let max_items = budget.max_recall_items.max(1);
 
@@ -1105,34 +1097,17 @@ pub(crate) async fn render_recall(
         let formatted = format_candidate(&item, index != 0 || !top_summary_only);
         let entry_len = formatted.len() + 2;
         let within_limit = limit.map_or(true, |max| injected_count < max);
-        let within_category_quota = match item.category {
-            Some(cat) => {
-                if let Some(&quota_tokens) = category_quotas.get(&cat) {
-                    let quota_bytes = quota_tokens.saturating_mul(4);
-                    let used = *cat_used.get(&cat).unwrap_or(&0);
-                    used == 0 || used + entry_len <= quota_bytes
-                } else {
-                    true
-                }
-            }
-            None => true,
-        };
         let within_budget = text.len() + entry_len <= list_budget;
-        let injected = within_limit && injected_count < max_items && within_category_quota && within_budget;
+        let injected = within_limit && injected_count < max_items && within_budget;
         let reason = if injected {
             injected_count += 1;
             if !text.is_empty() {
                 text.push_str("\n\n");
             }
             text.push_str(&formatted);
-            if let Some(cat) = item.category {
-                *cat_used.entry(cat).or_insert(0) += entry_len;
-            }
             "injected"
         } else if !within_limit || injected_count >= max_items {
             "max_items_reached"
-        } else if !within_category_quota {
-            "category_quota"
         } else {
             "token_budget"
         };

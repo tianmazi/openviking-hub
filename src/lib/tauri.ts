@@ -93,9 +93,9 @@ let previewPolicy: PolicyConfig = {
         max_recall_tokens: 2500,
       },
       codex: { default_recall_layer: "l0", max_recall_tokens: 2000 },
-      pi: { default_recall_layer: "l1", max_recall_tokens: 3000 },
-      antigravity: { default_recall_layer: "l1", max_recall_tokens: 4000 },
-      "deepseek-harness": { default_recall_layer: "l1", max_recall_tokens: 3000 },
+      pi: { default_recall_layer: "l0", max_recall_tokens: 3000 },
+      antigravity: { default_recall_layer: "l0", max_recall_tokens: 4000 },
+      "deepseek-harness": { default_recall_layer: "l0", max_recall_tokens: 3000 },
     },
   },
   lifecycle: {

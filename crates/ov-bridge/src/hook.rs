@@ -115,6 +115,13 @@ pub(crate) async fn execute_hook(
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let route = resolve_route_for_agent(policy, &cwd, Some(agent));
     let peer = project_peer(&route);
+    if route.is_fallback_inbox && matches!(event, "session-start" | "user-prompt-submit" | "pre-invocation") {
+        return if event == "session-start" {
+            "未识别当前项目，已暂停项目记忆注入。请在设置中映射工作目录，或配置 RESOURCE_POLICY.md。".into()
+        } else {
+            String::new()
+        };
+    }
     let mut evt = RecallEvent {
         id: Uuid::new_v4().to_string(),
         agent_id: agent.as_str().to_string(),
@@ -131,7 +138,8 @@ pub(crate) async fn execute_hook(
     let mut recall_hits: Vec<RecallHitRecord> = Vec::new();
     let text = match event {
         "session-start" => {
-            // Context Assembly I: Concurrent 4-category Startup Profile within a strict 2s timeout
+            let ctx = RecallContext::from_policy_route(policy, &route, "");
+            let preferences = format!("{}preferences/", route.target_memory_uri);
             let context_text = |res: Value| {
                 res.as_str()
                     .or_else(|| res["content"].as_str())
@@ -147,7 +155,7 @@ pub(crate) async fn execute_hook(
                         &route.target_resource_uri,
                         budget.default_recall_layer.as_str(),
                     );
-                    let user_fut = client.read_content(&route.target_memory_uri, "l0");
+                    let user_fut = client.read_content(&preferences, "l0");
                     let peer_fut = async {
                         if let Some(uri) = peer_mem_uri.as_deref() {
                             client.read_content(uri, "l0").await.ok().map(context_text).unwrap_or_default()
@@ -175,6 +183,7 @@ pub(crate) async fn execute_hook(
             );
             let now_ts = evt.created_at;
             if !project_text.trim().is_empty()
+                && ctx.content_scope_error(&route.target_resource_uri, &project_text).is_none()
                 && !is_recall_excluded(&project_text, respect_ttl_expiry, now_ts)
             {
                 project_sec.push_str(&format!(
@@ -200,8 +209,10 @@ pub(crate) async fn execute_hook(
 
             // 3. Recent Context (only included when actual active peer memory exists)
             let has_user_profile = !user_mem_l0.trim().is_empty()
+                && ctx.content_scope_error(&preferences, &user_mem_l0).is_none()
                 && !is_recall_excluded(&user_mem_l0, respect_ttl_expiry, now_ts);
             if !recent_peer_l0.trim().is_empty()
+                && ctx.content_scope_error(peer_mem_uri.as_deref().unwrap_or_default(), &recent_peer_l0).is_none()
                 && !is_recall_excluded(&recent_peer_l0, respect_ttl_expiry, now_ts)
             {
                 let mut rendered = compact_startup_entry(
@@ -260,7 +271,7 @@ pub(crate) async fn execute_hook(
             candidates.retain(|item| !is_foreign_agent_private_uri(policy, agent, &item.uri));
             let ctx = RecallContext::from_policy_route(policy, &route, prompt);
             let (text, layer, hits) = render_recall(
-                client, candidates, &budget, &ctx, &policy.budget.category_quotas,
+                client, candidates, &budget, &ctx,
                 respect_ttl_expiry, Some(5),
             ).await;
             evt.target_uri = hits.iter().find(|h| h.injected).map(|h| h.memory_uri.clone());

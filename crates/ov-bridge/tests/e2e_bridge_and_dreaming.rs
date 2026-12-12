@@ -507,8 +507,8 @@ async fn e2e_mcp_recall_and_capture_are_profile_scoped() {
     let unscoped = json!({ "name": "recall", "arguments": { "query": "git commit style" } });
     let text = mcp::call_tool(agent, &unscoped, &policy, &client, Some(&db)).await.unwrap();
     assert!(text.contains("<openviking_memory_reference") && text.contains("readonly=\"true\""));
-    assert!(text.contains("Auto-Expanded L1 Overview"));
-    assert!(text.contains("L1_OVERVIEW_FOR:viking://~/memories/preferences/git.md"));
+    assert!(!text.contains("L1 Overview"));
+    assert!(text.contains("viking://~/memories/preferences/git.md"));
     assert!(!text.contains("Private search result"));
     assert!(!text.contains("viking://~/memories/agents/pi/notes.md"));
     assert!(state.lock().unwrap().scoped_searches.is_empty());
@@ -527,7 +527,7 @@ async fn e2e_mcp_recall_and_capture_are_profile_scoped() {
 
     let work_events = db.list_events_for_profile(&client.profile_key(), None, 10).unwrap();
     assert_eq!(work_events.len(), 1);
-    assert_eq!(work_events[0].layer.as_deref(), Some("l1"));
+    assert_eq!(work_events[0].layer.as_deref(), Some("l0"));
     assert_eq!(work_events[0].target_uri.as_deref(), Some("viking://~/memories/preferences/git.md"));
     let other_events = db.list_events_for_profile(&other.profile_key(), None, 10).unwrap();
     assert_eq!(other_events.len(), 1);
@@ -553,6 +553,8 @@ async fn e2e_mcp_recall_and_capture_are_profile_scoped() {
     assert!(state.lock().unwrap().scoped_searches.iter().any(|req|
         req["target_uri"].as_str().is_some_and(|uri|uri.starts_with("viking://~/peers/project-"))));
     assert_eq!(state.lock().unwrap().scoped_searches.len(), 3);
+    policy.budget.agent_overrides.clear();
+    policy.budget.default_recall_layer = ContextLayer::L1;
     state.lock().unwrap().long_overview = true;
     let limited = json!({ "name": "recall", "arguments": { "query": "git commit style", "limit": 1 } });
     let text = mcp::call_tool(agent, &limited, &policy, &client, None).await.unwrap();
@@ -1405,7 +1407,7 @@ async fn e2e_recall_and_startup_filter_authoritative_lifecycle_data() {
     const ACTIVE: &str = "viking://~/memories/preferences/active.md";
     const SUPERSEDED: &str = "viking://~/memories/preferences/superseded.md";
     const EXPIRED: &str = "viking://~/memories/events/expired.md";
-    const USER_MEMORIES: &str = ov_core::policy::router::USER_MEMORIES_URI;
+    const USER_MEMORIES: &str = "viking://~/memories/preferences/";
     let state = Arc::new(Mutex::new(MockState {
         recall_results: Some(json!([
             {"uri": "viking://~/memories/preferences/stale-status.md", "score": 1.0, "status": "superseded"},
@@ -1430,6 +1432,11 @@ async fn e2e_recall_and_startup_filter_authoritative_lifecycle_data() {
     policy.routing.auto_map_git_repo = false;
     policy.routing.respect_project_policy_file = false;
     let params = json!({"name":"recall", "arguments":{"query":"recall lifecycle notes"}});
+    policy.routing.workspace_mappings.push(WorkspaceMapping {
+        local_path: std::env::current_dir().unwrap(),
+        resource_uri: "viking://resources/projects/demo/".into(),
+        visibility: VisibilityScope::Shared,
+    });
     let payload = json!({"prompt":"recall lifecycle notes"});
 
     for respect_ttl_expiry in [true, false] {
@@ -1921,13 +1928,13 @@ async fn e2e_dreaming_skips_merge_across_incompatible_scopes() {
 }
 
 #[tokio::test]
-async fn e2e_recall_scope_isolation_machine_project_demotion_and_env() {
+async fn e2e_recall_scope_isolation_machine_project_and_env() {
     const WRONG_OS: &str = "viking://~/memories/entities/wrong-os.md";
     const WRONG_MACHINE: &str = "viking://~/memories/entities/wrong-machine.md";
     const WRONG_DETAIL: &str = "viking://~/memories/entities/wrong-detail.md";
     const L2_CROSS_DROPPED: &str = "viking://~/memories/entities/l2-cross-dropped.md";
     const IN_PROJECT: &str = "viking://~/memories/entities/in-project.md";
-    const CROSS_KEPT: &str = "viking://~/memories/entities/cross-kept.md";
+    const CROSS_HIGH: &str = "viking://~/memories/entities/cross-kept.md";
     const CROSS_DROPPED: &str = "viking://~/memories/entities/cross-dropped.md";
     const FAT: &str = "viking://~/memories/entities/fat.md";
     let other_os = if current_os_label() == "macos" { "windows" } else { "macos" };
@@ -1944,7 +1951,7 @@ async fn e2e_recall_scope_isolation_machine_project_demotion_and_env() {
             {"uri": WRONG_MACHINE, "score": 0.98, "metadata": {"machine": "other-machine"}},
             {"uri": WRONG_DETAIL, "score": 0.95},
             {"uri": L2_CROSS_DROPPED, "score": 0.74, "snippet": "Abstract without frontmatter"},
-            {"uri": CROSS_KEPT, "score": 0.90, "project": "other-proj"},
+            {"uri": CROSS_HIGH, "score": 0.90, "project": "other-proj"},
             {"uri": IN_PROJECT, "score": 0.78, "snippet": scoped_snippet,
              "metadata": {"machine": "WORKSTATION", "os": current_os_label()}},
             {"uri": CROSS_DROPPED, "score": 0.75, "project": "other-proj"},
@@ -1973,9 +1980,9 @@ async fn e2e_recall_scope_isolation_machine_project_demotion_and_env() {
         hook::execute_hook("user-prompt-submit", AgentId::Codex, &payload, &policy, &client, Some(&db)).await,
         hook::execute_hook("pre-invocation", AgentId::Antigravity, &payload, &policy, &client, Some(&db)).await,
     ] {
-        assert!(output.find(IN_PROJECT).unwrap() < output.find(CROSS_KEPT).unwrap());
+        assert!(output.contains(IN_PROJECT) && !output.contains(CROSS_HIGH));
         assert!(output.contains("[env: prod]") && output.contains("[project: THIS-PROJ]"));
-        assert!(output.contains("score 0.65") && output.contains("Production detail"));
+        assert!(output.contains("score 0.78") && output.contains("Production detail"));
         for dropped in [WRONG_OS, WRONG_MACHINE, WRONG_DETAIL, L2_CROSS_DROPPED, CROSS_DROPPED, FAT] {
             assert!(!output.contains(dropped), "{dropped}");
         }
@@ -1987,18 +1994,18 @@ async fn e2e_recall_scope_isolation_machine_project_demotion_and_env() {
         let hits = db.list_recall_hits_for_event(&event.id).unwrap();
         for (uri, reason) in [
             (WRONG_OS, "wrong_machine"), (WRONG_MACHINE, "wrong_machine"),
-            (WRONG_DETAIL, "wrong_machine"), (L2_CROSS_DROPPED, "cross_project_demoted"),
-            (CROSS_DROPPED, "cross_project_demoted"), (FAT, "cross_env_demoted"),
+            (WRONG_DETAIL, "wrong_machine"), (L2_CROSS_DROPPED, "wrong_project"),
+            (CROSS_DROPPED, "wrong_project"), (FAT, "wrong_environment"),
         ] {
             assert_eq!(hits.iter().filter(|h| h.memory_uri == uri && h.reason == reason && !h.injected).count(), 1);
         }
-        let cross = hits.iter().find(|h| h.memory_uri == CROSS_KEPT).unwrap();
-        assert!(cross.injected && (cross.score - 0.65).abs() < 1e-9);
+        let cross = hits.iter().find(|h| h.memory_uri == CROSS_HIGH).unwrap();
+        assert!(!cross.injected && (cross.score - 0.90).abs() < 1e-9);
     }
     // Default L0 recall must also hydrate L2 scope metadata before ranking/filtering.
     policy.budget.default_recall_layer = ContextLayer::L0;
     let l0_text = mcp::call_tool_in_workspace(AgentId::Codex, &params, &policy, &client, None, workspace.path()).await.unwrap();
-    assert!(l0_text.contains(IN_PROJECT) && l0_text.contains(CROSS_KEPT));
+    assert!(l0_text.contains(IN_PROJECT) && !l0_text.contains(CROSS_HIGH));
     assert!(!l0_text.contains(WRONG_DETAIL) && !l0_text.contains(L2_CROSS_DROPPED));
     policy.budget.default_recall_layer = ContextLayer::L2;
     let comparison = json!({"prompt": "Compare FAT vs prod", "cwd": workspace.path()});
@@ -2166,4 +2173,17 @@ async fn private_turn_never_reaches_server_or_later_capture() {
     hook::execute_hook("stop", agent, &input, &policy, &client, Some(&db)).await;
     ov_core::capture::sync_capture(&db, &client, 0, false).await.unwrap();
     assert_eq!(state.lock().unwrap().session_messages, ["public"]);
+}
+
+#[tokio::test]
+async fn unmapped_workspace_never_injects_inbox() {
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let client = test_client(&start_mock_openviking_server(state.clone()).await, "work");
+    let tmp = tempdir().unwrap();
+    let payload = json!({"cwd":tmp.path(), "prompt":"continue"});
+    let policy = PolicyConfig::default();
+    let startup = hook::execute_hook("session-start", AgentId::Codex, &payload, &policy, &client, None).await;
+    assert!(startup.contains("映射") && !startup.contains("inbox"));
+    assert!(hook::execute_hook("user-prompt-submit", AgentId::Codex, &payload, &policy, &client, None).await.is_empty());
+    assert!(state.lock().unwrap().scoped_searches.is_empty());
 }

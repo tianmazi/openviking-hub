@@ -248,7 +248,9 @@ pub(crate) fn render_frontmatter(yaml: Option<&str>, body: &str, next: &MemoryPr
     out.push_str(&format!("updated_at: {}\n", yaml_scalar(&merged.updated_at)));
     out.push_str(&format!("updated_by: {}\n", yaml_scalar(&merged.updated_by)));
     out.push_str(&format!("verified: {}\n", merged.verified));
-    out.push_str(&format!("confidence: {:.2}\n", merged.confidence));
+    if merged.confidence > 0.0 {
+        out.push_str(&format!("confidence: {:.2}\n", merged.confidence));
+    }
     out.push_str(&format!("scope: {}\n", yaml_scalar(&merged.scope)));
     out.push_str(&format!("status: {}\n", yaml_scalar(&merged.status)));
     if let Some(ref sup) = merged.superseded_by {
