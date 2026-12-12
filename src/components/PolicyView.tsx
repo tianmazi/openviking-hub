@@ -1,18 +1,16 @@
 import { useEffect, useMemo, useState } from "react";
 import { Plus, RotateCcw, Save, Trash2 } from "lucide-react";
+import { api } from "../lib/tauri";
 import type {
   AgentId,
   ContextLayer,
-  DreamingTrigger,
-  MemoryCategory,
-  MutabilityMode,
   PolicyConfig,
-  ReflectorMode,
   VisibilityScope,
 } from "../types/openviking";
 
 interface PolicyViewProps {
   policy: PolicyConfig;
+  onAdvanced: (tab: "tree" | "events" | "dreaming") => void;
   onSave: (next: PolicyConfig) => Promise<void>;
 }
 
@@ -24,16 +22,7 @@ const AGENT_LABELS: Record<AgentId, string> = {
   "deepseek-harness": "DeepSeek Harness (dsh)",
 };
 
-const CATEGORIES: Array<{ id: MemoryCategory; label: string }> = [
-  { id: "profile", label: "Profile（用户画像）" },
-  { id: "preferences", label: "Preferences（偏好习惯）" },
-  { id: "entities", label: "Entities（项目/实体）" },
-  { id: "events", label: "Events（历史事件）" },
-  { id: "cases", label: "Cases（踩坑案例）" },
-  { id: "patterns", label: "Patterns（复用模式）" },
-];
-
-export function PolicyView({ policy, onSave }: PolicyViewProps) {
+export function PolicyView({ policy, onSave, onAdvanced }: PolicyViewProps) {
   const [draft, setDraft] = useState<PolicyConfig>(policy);
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
@@ -55,11 +44,6 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
     const score = draft.budget.min_recall_score ?? 0.6;
     if (!Number.isFinite(score) || score < 0 || score > 1) {
       setMsg("保存失败：最低召回相似度门控必须在 0.0 到 1.0 之间。");
-      return;
-    }
-    const penalty = draft.budget.cross_project_penalty ?? 0.25;
-    if (!Number.isFinite(penalty) || penalty < 0 || penalty > 1) {
-      setMsg("保存失败：跨项目降权幅度必须在 0.0 到 1.0 之间。");
       return;
     }
     setSaving(true);
@@ -109,9 +93,9 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
     <div className="h-full overflow-y-auto p-6 pb-20 space-y-6 relative">
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-lg font-semibold text-zinc-100">内置记忆治理策略中心</h1>
+          <h1 className="text-lg font-semibold text-zinc-100">设置</h1>
           <p className="text-xs text-zinc-400 mt-1">
-            配置作用域路由、分层 Token 预算、六类记忆配额/可变性以及 Dreaming 后台异步整理规则（落盘于{" "}
+            配置项目路由与记忆预算（落盘于{" "}
             <code className="font-mono text-zinc-300">~/.openviking/policy.toml</code>）。
           </p>
         </div>
@@ -125,6 +109,13 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
         </button>
       </div>
 
+      <div className="flex items-center flex-wrap gap-4 text-xs text-indigo-300">
+        <span className="text-zinc-400">高级</span>
+        <button onClick={() => onAdvanced("tree")}>URI 目录</button>
+        <button onClick={() => onAdvanced("events")}>召回记录</button>
+        <button onClick={() => onAdvanced("dreaming")}>手动整理与历史快照</button>
+      </div>
+
       {msg && (
         <div className="px-3.5 py-2.5 rounded-lg bg-indigo-500/10 border border-indigo-500/25 text-xs text-indigo-200">
           {msg}
@@ -135,7 +126,7 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
         <div className="flex items-center justify-between gap-4">
           <div>
             <label className="text-sm font-semibold text-zinc-100 block">
-              会话归档阈值（Token，0 表示每轮立即归档）
+              会话提交阈值（Token，0 表示每轮立即提交）
             </label>
             <p className="text-xs text-zinc-400 mt-0.5">
               达到该阈值或触发 PreCompact / SessionEnd 时自动提交远端抽取记忆。
@@ -350,7 +341,7 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
         </div>
       </section>
 
-      {/* 2. Tiered Token Budget + Six-Category Quotas & Mutability */}
+      {/* 2. Recall budget */}
       <section className="rounded-xl bg-surface-1 border border-border-subtle p-5 space-y-5">
         <h2 className="text-sm font-semibold text-zinc-100">2. 分层注入与按 Agent Token 预算</h2>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
@@ -401,7 +392,7 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
           <label className="p-3 rounded-lg bg-surface-2 border border-border-subtle flex items-center justify-between gap-3">
             <div>
               <div className="font-medium text-zinc-200">启用项目 / 机器 / 环境三层召回隔离</div>
-              <div className="text-[11px] text-zinc-400">拦截异机本地记忆，跨项目与跨环境按降权保留处理</div>
+              <div className="text-[11px] text-zinc-400">排除其他项目、设备和明确不匹配的环境</div>
             </div>
             <input
               type="checkbox"
@@ -414,28 +405,6 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
               }
             />
           </label>
-          <div className="p-3 rounded-lg bg-surface-2 border border-border-subtle flex items-center justify-between gap-3">
-            <div>
-              <div className="font-medium text-zinc-200">跨项目召回降权幅度（0.0–1.0）</div>
-              <div className="text-[11px] text-zinc-400">其他项目记忆扣除该分值后参与排序，低于门控则跳过</div>
-            </div>
-            <input
-              type="number"
-              min={0}
-              max={1}
-              step={0.05}
-              value={draft.budget.cross_project_penalty ?? 0.25}
-              onChange={(e) => {
-                const raw = Number(e.target.value);
-                const clamped = Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0;
-                setDraft({
-                  ...draft,
-                  budget: { ...draft.budget, cross_project_penalty: clamped },
-                });
-              }}
-              className="w-20 bg-surface-1 border border-border-subtle rounded px-2 py-1 font-mono text-zinc-200"
-            />
-          </div>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {(Object.keys(AGENT_LABELS) as AgentId[]).map((agentId) => {
@@ -504,543 +473,18 @@ export function PolicyView({ policy, onSave }: PolicyViewProps) {
           })}
         </div>
 
-        <div className="space-y-2">
-          <div className="text-xs font-medium text-zinc-300">六类记忆独立配额与更新策略</div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
-            {CATEGORIES.map((cat) => (
-              <div
-                key={cat.id}
-                className="p-3 rounded-lg bg-surface-2 border border-border-subtle space-y-2"
-              >
-                <div className="text-[11px] font-medium text-zinc-200">{cat.label}</div>
-                <div className="flex items-center justify-between gap-2">
-                  <input
-                    type="number"
-                    min={50}
-                    step={50}
-                    value={draft.budget.category_quotas[cat.id] ?? 200}
-                    onChange={(e) =>
-                      setDraft({
-                        ...draft,
-                        budget: {
-                          ...draft.budget,
-                          category_quotas: {
-                            ...draft.budget.category_quotas,
-                            [cat.id]: Number(e.target.value),
-                          },
-                        },
-                      })
-                    }
-                    className="w-24 bg-surface-1 border border-border-subtle rounded px-2 py-1 font-mono text-[11px] text-zinc-200"
-                  />
-                  <select
-                    value={draft.lifecycle.category_mutability[cat.id] ?? "immutable"}
-                    onChange={(e) =>
-                      setDraft({
-                        ...draft,
-                        lifecycle: {
-                          ...draft.lifecycle,
-                          category_mutability: {
-                            ...draft.lifecycle.category_mutability,
-                            [cat.id]: e.target.value as MutabilityMode,
-                          },
-                        },
-                      })
-                    }
-                    className="bg-surface-1 border border-border-subtle rounded px-2 py-1 font-mono text-[11px] text-zinc-200"
-                  >
-                    <option value="mutable">mutable（可合并）</option>
-                    <option value="immutable">immutable（仅归档）</option>
-                  </select>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
       </section>
 
-      {/* 3. Dreaming & Archival */}
-      <section className="rounded-xl bg-surface-1 border border-border-subtle p-5 space-y-4">
-        <h2 className="text-sm font-semibold text-zinc-100">3. Dreaming 后台整理与冷记忆归档</h2>
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-4 text-xs">
-          <div className="space-y-1.5">
-            <label className="text-zinc-400">触发模式</label>
-            <select
-              value={draft.lifecycle.dreaming.trigger}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  lifecycle: {
-                    ...draft.lifecycle,
-                    dreaming: {
-                      ...draft.lifecycle.dreaming,
-                      trigger: e.target.value as DreamingTrigger,
-                    },
-                  },
-                })
-              }
-              className="w-full bg-surface-2 border border-border-subtle rounded-lg px-3 py-2 text-zinc-200"
-            >
-              <option value="schedule">Cron 定时</option>
-              <option value="session_threshold">累计会话数阈值</option>
-              <option value="manual">仅手动触发</option>
-            </select>
-          </div>
-          <div className="space-y-1.5">
-            <label className="text-zinc-400">定时 Cron / 会话阈值</label>
-            {draft.lifecycle.dreaming.trigger === "session_threshold" ? (
-              <input
-                type="number"
-                min={1}
-                value={draft.lifecycle.dreaming.session_threshold}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    lifecycle: {
-                      ...draft.lifecycle,
-                      dreaming: {
-                        ...draft.lifecycle.dreaming,
-                        session_threshold: Number(e.target.value),
-                      },
-                    },
-                  })
-                }
-                className="w-full bg-surface-2 border border-border-subtle rounded-lg px-3 py-2 font-mono text-zinc-200"
-              />
-            ) : (
-              <input
-                value={draft.lifecycle.dreaming.cron}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    lifecycle: {
-                      ...draft.lifecycle,
-                      dreaming: { ...draft.lifecycle.dreaming, cron: e.target.value },
-                    },
-                  })
-                }
-                className="w-full bg-surface-2 border border-border-subtle rounded-lg px-3 py-2 font-mono text-zinc-200"
-              />
-            )}
-          </div>
-          <div className="space-y-1.5">
-            <label className="text-zinc-400">冷记忆归档天数</label>
-            <input
-              type="number"
-              min={7}
-              value={draft.lifecycle.archival.stale_days}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  lifecycle: {
-                    ...draft.lifecycle,
-                    archival: {
-                      ...draft.lifecycle.archival,
-                      stale_days: Number(e.target.value),
-                    },
-                  },
-                })
-              }
-              className="w-full bg-surface-2 border border-border-subtle rounded-lg px-3 py-2 font-mono text-zinc-200"
-            />
-          </div>
-          <div className="space-y-1.5">
-            <label className="text-zinc-400">归档目标 URI</label>
-            <input
-              value={draft.lifecycle.archival.archive_uri}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  lifecycle: {
-                    ...draft.lifecycle,
-                    archival: {
-                      ...draft.lifecycle.archival,
-                      archive_uri: e.target.value,
-                    },
-                  },
-                })
-              }
-              className="w-full bg-surface-2 border border-border-subtle rounded-lg px-3 py-2 font-mono text-zinc-200"
-            />
-          </div>
-        </div>
-        <div className="flex flex-wrap gap-4 text-xs text-zinc-300">
-          <label className="inline-flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={draft.lifecycle.dreaming.auto_snapshot_before_run}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  lifecycle: {
-                    ...draft.lifecycle,
-                    dreaming: {
-                      ...draft.lifecycle.dreaming,
-                      auto_snapshot_before_run: e.target.checked,
-                    },
-                  },
-                })
-              }
-            />
-            Commit 前自动创建 OpenViking Snapshot（支持一键回滚）
-          </label>
-          <label className="inline-flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={draft.lifecycle.dreaming.require_human_review}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  lifecycle: {
-                    ...draft.lifecycle,
-                    dreaming: {
-                      ...draft.lifecycle.dreaming,
-                      require_human_review: e.target.checked,
-                    },
-                  },
-                })
-              }
-            />
-            启用人工审核台（Stage-then-Commit）
-          </label>
-          <label className="inline-flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={draft.lifecycle.dreaming.auto_apply_low_risk ?? false}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  lifecycle: {
-                    ...draft.lifecycle,
-                    dreaming: {
-                      ...draft.lifecycle.dreaming,
-                      auto_apply_low_risk: e.target.checked,
-                    },
-                  },
-                })
-              }
-            />
-            低风险变更自动执行并创建快照（中高风险与冲突仍留待人工审核）
-          </label>
-          <label className="inline-flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={draft.lifecycle.dreaming.compile_wiki}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  lifecycle: {
-                    ...draft.lifecycle,
-                    dreaming: { ...draft.lifecycle.dreaming, compile_wiki: e.target.checked },
-                  },
-                })
-              }
-            />
-            定期触发 Wiki 编译（POST /api/v1/compile）
-          </label>
-          <label className="inline-flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={draft.lifecycle.dreaming.demote_cold_index ?? true}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  lifecycle: {
-                    ...draft.lifecycle,
-                    dreaming: { ...draft.lifecycle.dreaming, demote_cold_index: e.target.checked },
-                  },
-                })
-              }
-            />
-            自动降级冷/超长顶层索引（DemoteFromIndex）
-          </label>
-          <label className="inline-flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={draft.lifecycle.dreaming.incremental_mode ?? true}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  lifecycle: {
-                    ...draft.lifecycle,
-                    dreaming: { ...draft.lifecycle.dreaming, incremental_mode: e.target.checked },
-                  },
-                })
-              }
-            />
-            增量 Dreaming 扫描（仅比对近期变动或命中笔记）
-          </label>
-          <label className="inline-flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={draft.lifecycle.dreaming.verify_against_transcripts ?? true}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  lifecycle: {
-                    ...draft.lifecycle,
-                    dreaming: {
-                      ...draft.lifecycle.dreaming,
-                      verify_against_transcripts: e.target.checked,
-                    },
-                  },
-                })
-              }
-            />
-            对照本地已提交对话日志做事实验证（Ground-Truth 纠错）
-          </label>
-          <label className="inline-flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={draft.lifecycle.dreaming.reclassify_misplaced ?? true}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  lifecycle: {
-                    ...draft.lifecycle,
-                    dreaming: {
-                      ...draft.lifecycle.dreaming,
-                      reclassify_misplaced: e.target.checked,
-                    },
-                  },
-                })
-              }
-            />
-            偏好/画像混入本机路径时自动提案迁移至 entities（分类纠偏）
-          </label>
-          <label className="inline-flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={draft.lifecycle.archival.respect_ttl_expiry ?? true}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  lifecycle: {
-                    ...draft.lifecycle,
-                    archival: { ...draft.lifecycle.archival, respect_ttl_expiry: e.target.checked },
-                  },
-                })
-              }
-            />
-            启用事件 TTL 到期立即拦截与归档（expires_at）
-          </label>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
-          <div className="space-y-1.5">
-            <label className="text-zinc-400">索引降级未命中天数</label>
-            <input
-              type="number"
-              min={3}
-              value={draft.lifecycle.dreaming.demote_stale_days ?? 21}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  lifecycle: {
-                    ...draft.lifecycle,
-                    dreaming: {
-                      ...draft.lifecycle.dreaming,
-                      demote_stale_days: Math.max(1, Number(e.target.value)),
-                    },
-                  },
-                })
-              }
-              className="w-full bg-surface-2 border border-border-subtle rounded-lg px-3 py-2 font-mono text-zinc-200"
-            />
-          </div>
-          <div className="space-y-1.5">
-            <label className="text-zinc-400">顶层单条索引字节上限</label>
-            <input
-              type="number"
-              min={256}
-              step={256}
-              value={draft.lifecycle.dreaming.max_index_entry_bytes ?? 2048}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  lifecycle: {
-                    ...draft.lifecycle,
-                    dreaming: {
-                      ...draft.lifecycle.dreaming,
-                      max_index_entry_bytes: Math.max(0, Number(e.target.value)),
-                    },
-                  },
-                })
-              }
-              className="w-full bg-surface-2 border border-border-subtle rounded-lg px-3 py-2 font-mono text-zinc-200"
-            />
-          </div>
-          <div className="space-y-1.5">
-            <label className="text-zinc-400">Events 默认 TTL 天数（0=不强制，推荐 14）</label>
-            <input
-              type="number"
-              min={0}
-              value={draft.lifecycle.archival.episode_default_ttl_days ?? 14}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  lifecycle: {
-                    ...draft.lifecycle,
-                    archival: {
-                      ...draft.lifecycle.archival,
-                      episode_default_ttl_days: Math.max(0, Number(e.target.value)),
-                    },
-                  },
-                })
-              }
-              className="w-full bg-surface-2 border border-border-subtle rounded-lg px-3 py-2 font-mono text-zinc-200"
-            />
-          </div>
-          <div className="space-y-1.5">
-            <label className="text-zinc-400">单篇 Event 归档体积上限（字节，0=不限制）</label>
-            <input
-              type="number"
-              min={0}
-              step={1024}
-              value={draft.lifecycle.archival.max_event_bytes ?? 8192}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  lifecycle: {
-                    ...draft.lifecycle,
-                    archival: {
-                      ...draft.lifecycle.archival,
-                      max_event_bytes: Math.max(0, Math.floor(Number(e.target.value))),
-                    },
-                  },
-                })
-              }
-              className="w-full bg-surface-2 border border-border-subtle rounded-lg px-3 py-2 font-mono text-zinc-200"
-            />
-          </div>
-        </div>
-
-        <div className="pt-3 border-t border-border-subtle space-y-3">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-zinc-200">
-              Dreaming 语义反思器（睡眠期提纯引擎）
-            </span>
-            <span className="text-[11px] text-zinc-500">
-              建议优先复用本机强模型 CLI（claude / codex）提纯规程记忆；小参数端侧模型建议保持关闭低风险自动执行
-            </span>
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-            <div className="space-y-1.5">
-              <label className="text-zinc-400">反思器模式</label>
-              <select
-                value={draft.lifecycle.dreaming.reflector_mode}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    lifecycle: {
-                      ...draft.lifecycle,
-                      dreaming: {
-                        ...draft.lifecycle.dreaming,
-                        reflector_mode: e.target.value as ReflectorMode,
-                      },
-                    },
-                  })
-                }
-                className="w-full bg-surface-2 border border-border-subtle rounded-lg px-3 py-2 text-zinc-200"
-              >
-                <option value="deterministic">纯程序确定性模式（零 Token）</option>
-                <option value="local_cli">复用本机 CLI Agent（claude / codex）</option>
-                <option value="openai_compatible">自定义 LLM 端点（Ollama / OpenAI）</option>
-              </select>
-            </div>
-
-            {draft.lifecycle.dreaming.reflector_mode === "local_cli" && (
-              <div className="space-y-1.5">
-                <label className="text-zinc-400">首选本机 CLI</label>
-                <select
-                  value={draft.lifecycle.dreaming.reflector_cli_agent}
-                  onChange={(e) =>
-                    setDraft({
-                      ...draft,
-                      lifecycle: {
-                        ...draft.lifecycle,
-                        dreaming: {
-                          ...draft.lifecycle.dreaming,
-                          reflector_cli_agent: e.target.value,
-                        },
-                      },
-                    })
-                  }
-                  className="w-full bg-surface-2 border border-border-subtle rounded-lg px-3 py-2 text-zinc-200"
-                >
-                  <option value="auto">自动探测（claude 优先，其次 codex）</option>
-                  <option value="claude-code">Claude Code (claude -p)</option>
-                  <option value="codex">Codex (codex exec)</option>
-                </select>
-              </div>
-            )}
-
-            {draft.lifecycle.dreaming.reflector_mode === "openai_compatible" && (
-              <>
-                <div className="space-y-1.5">
-                  <label className="text-zinc-400">OpenAI 兼容 Base URL</label>
-                  <input
-                    value={draft.lifecycle.dreaming.reflector_endpoint}
-                    onChange={(e) =>
-                      setDraft({
-                        ...draft,
-                        lifecycle: {
-                          ...draft.lifecycle,
-                          dreaming: {
-                            ...draft.lifecycle.dreaming,
-                            reflector_endpoint: e.target.value,
-                          },
-                        },
-                      })
-                    }
-                    placeholder="http://127.0.0.1:11434/v1"
-                    className="w-full bg-surface-2 border border-border-subtle rounded-lg px-3 py-2 font-mono text-zinc-200"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <label className="text-zinc-400">模型名称 / API Key（可选）</label>
-                  <div className="flex gap-2">
-                    <input
-                      value={draft.lifecycle.dreaming.reflector_model}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          lifecycle: {
-                            ...draft.lifecycle,
-                            dreaming: {
-                              ...draft.lifecycle.dreaming,
-                              reflector_model: e.target.value,
-                            },
-                          },
-                        })
-                      }
-                      placeholder="qwen2.5:7b"
-                      className="flex-1 bg-surface-2 border border-border-subtle rounded-lg px-2.5 py-2 font-mono text-zinc-200"
-                    />
-                    <input
-                      type="password"
-                      value={draft.lifecycle.dreaming.reflector_api_key}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          lifecycle: {
-                            ...draft.lifecycle,
-                            dreaming: {
-                              ...draft.lifecycle.dreaming,
-                              reflector_api_key: e.target.value,
-                            },
-                          },
-                        })
-                      }
-                      placeholder="API Key"
-                      className="w-28 bg-surface-2 border border-border-subtle rounded-lg px-2.5 py-2 font-mono text-zinc-200"
-                    />
-                  </div>
-                </div>
-              </>
-            )}
-          </div>
-        </div>
+      <section className="rounded-xl bg-surface-1 border border-border-subtle p-5 space-y-3 text-xs text-zinc-400">
+        <h2 className="text-sm font-semibold text-zinc-100">升级说明与本地数据</h2>
+        <p>旧的定时整理、会话数触发、冷热归档和自动应用已停用。历史建议和快照仍可查看。提交成功后不再额外保存对话正文。</p>
+        <button className="text-amber-300" onClick={async () => {
+          if (!window.confirm("永久清理当前连接的旧对话校验副本？不会影响待发送消息和服务器记忆。")) return;
+          try {
+            const count = await api.clearLegacyTranscripts();
+            setMsg(`已清理 ${count} 条旧对话副本。`);
+          } catch (e) { setMsg(String(e)); }
+        }}>清理旧版对话校验副本</button>
       </section>
 
       {/* Sticky Dirty-State Unsaved Changes Bar */}

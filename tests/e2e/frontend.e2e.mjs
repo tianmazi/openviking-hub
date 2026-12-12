@@ -46,7 +46,10 @@ try {
   assert.match(jsCode, /viking:\/\//, "viking:// explorer must be present in bundle");
   assert.match(jsCode, /Antigravity/, "Antigravity adapter UI must be present in bundle");
   assert.match(jsCode, /Unified Line Diff/, "Line diff view must be present in bundle");
-  assert.match(jsCode, /实时记忆信息流拓扑/, "MemoryFlowCanvas live topology must be present in bundle");
+  assert.match(jsCode, /手动整理与历史快照/);
+  assert.match(jsCode, /撤销上次修改/);
+  assert.match(jsCode, /确认删除/);
+  assert.doesNotMatch(jsCode, /批量批准安全项|定时整理规则|跨项目召回降权幅度/);
 
   console.log("Frontend E2E smoke test passed:", baseUrl);
 } catch (err) {

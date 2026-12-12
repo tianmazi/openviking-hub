@@ -113,16 +113,17 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "recall",
-            "description": "Search shared OpenViking memories and project resources with policy-governed L0/L1/L2 token budgeting and automatic L0->L1 expansion.",
+            "description": "Search shared OpenViking memories and project resources with policy-governed L0/L1/L2 token budgeting. Use read_uri for details. For an explicit handoff, pass task_id or list_tasks and ask the user which task to resume.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Natural language search query" },
+                    "task_id": { "type": "string", "description": "Exact task or PR, e.g. PR-42" },
+                    "list_tasks": { "type": "boolean", "description": "List handoff IDs in this workspace without reading their progress" },
                     "target_uri": { "type": "string", "description": "Defaults to the workspace scope. Use a viking:// URI to override it or an empty string for global recall." },
                     "cwd": { "type": "string", "description": "Optional active workspace directory path for project routing and scope isolation (pass session cwd from global MCP hosts like DeepSeek Harness)." },
                     "limit": { "type": "integer", "description": "Maximum items to return" }
-                },
-                "required": ["query"]
+                }
             }
         },
         {
@@ -132,7 +133,13 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "uri": { "type": "string", "description": "Optional target viking:// URI (auto-routed if omitted)" },
-                    "content": { "type": "string", "description": "Markdown content to store" },
+                    "content": { "type": "string", "description": "Markdown note or current progress for a handoff" },
+                    "task_id": { "type": "string", "description": "Only on explicit handoff or task pause. Replaces this project task's summary. Include decision, remaining, next_step and source_ref." },
+                    "decision": { "type": "string", "description": "Confirmed decision and reason, including rejected approach" },
+                    "remaining": { "type": "string", "description": "Unfinished or unverified work" },
+                    "next_step": { "type": "string" },
+                    "source_ref": { "type": "string", "description": "PR, change link or session reference" },
+                    "source_session": { "type": "string" },
                     "cwd": { "type": "string", "description": "Optional active workspace directory path for project routing and default project tagging (pass session cwd from global MCP hosts like DeepSeek Harness)." },
                     "visibility": { "type": "string", "enum": ["shared", "private"], "description": "Use 'private' to isolate into this agent's private namespace when enabled" },
                     "verified": { "type": "boolean", "description": "Optional verification flag for Write-Gate provenance" },
@@ -203,6 +210,9 @@ pub(crate) async fn call_tool_in_workspace(
     db: Option<&DesktopDb>,
     cwd: &Path,
 ) -> Result<String, String> {
+    if policy.global.privacy_mode {
+        return Err("Privacy mode: memory access is paused".into());
+    }
     let start = Instant::now();
     let name = params
         .get("name")
@@ -222,14 +232,46 @@ pub(crate) async fn call_tool_in_workspace(
     let effective_cwd = resolve_effective_cwd(&args, cwd);
 
     match name {
+        "recall" if args.get("task_id").is_some() || args["list_tasks"] == true => {
+            let route = resolve_route_for_agent(policy, &effective_cwd, Some(agent));
+            let root = handoff_root(&route)?;
+            check_access(&root)?;
+            if args["list_tasks"] == true {
+                let items = client.ls(&root).await.map_err(|e| e.to_string())?;
+                let ids: Vec<_> = items.as_array().into_iter().flatten()
+                    .filter_map(|item| item["uri"].as_str()?.strip_prefix(&root)?.strip_suffix(".md"))
+                    .filter(|id| valid_task_id(id)).collect();
+                return Ok(format!("Select a task_id to resume: {}", json!(ids)));
+            }
+            let uri = task_uri(&root, &args)?;
+            let raw = extract_content_text(&client.read_content(&uri, "l2").await.map_err(|e| e.to_string())?);
+            let ctx = RecallContext::from_policy_route(policy, &route, "");
+            if raw.trim().is_empty() || ctx.content_scope_error(&uri, &raw).is_some()
+                || is_recall_excluded(&raw, true, Utc::now().timestamp()) {
+                return Err("No active handoff in this scope".into());
+            }
+            let saved = raw.lines().find_map(|s| s.strip_prefix("Commit: ")).unwrap_or("unknown");
+            let current = git_value(&effective_cwd, &["rev-parse", "--verify", "HEAD"]);
+            let warning = if saved == "unknown" || current == "unknown" {
+                "版本未知，请先核对工作区。".to_owned()
+            } else if current != saved {
+                format!("版本不一致，交接提交 {saved}，当前提交 {current}。请先检查差异。")
+            } else {
+                "提交一致，未提交的文件不会同步。".to_owned()
+            };
+            Ok(wrap_ifc_readonly(&format!("{warning}\n{raw}"), &uri, "reference"))
+        }
         "recall" => {
             let query = args
                 .get("query")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing query")?;
             let route = resolve_route_for_agent(policy, &effective_cwd, Some(agent));
-            let ctx = RecallContext::from_policy_route(policy, &route, query);
+            let mut ctx = RecallContext::from_policy_route(policy, &route, query);
             let explicit_uri = args.get("target_uri").and_then(Value::as_str);
+            if let Some(uri) = explicit_uri.filter(|v| !v.trim().is_empty()) {
+                ctx.resource = Some(uri.trim().to_owned());
+            }
             let peer = if explicit_uri.is_none() { project_peer(&route) } else { None };
             let target_uri = explicit_uri.map(|uri| uri.trim().to_owned()).unwrap_or(route.target_resource_uri);
             let target_uri = (!target_uri.is_empty()).then_some(target_uri);
@@ -258,7 +300,7 @@ pub(crate) async fn call_tool_in_workspace(
 
             candidates.retain(|item| !is_foreign_agent_private_uri(policy, agent, &item.uri));
             let (text, layer, hits) = render_recall(
-                client, candidates, &budget, &ctx, &policy.budget.category_quotas,
+                client, candidates, &budget, &ctx,
                 policy.lifecycle.archival.respect_ttl_expiry, limit,
             ).await;
             let wrapped = wrap_ifc_readonly(
@@ -273,7 +315,7 @@ pub(crate) async fn call_tool_in_workspace(
                     id: Uuid::new_v4().to_string(),
                     agent_id: agent.as_str().to_string(),
                     event_type: "recall".to_string(),
-                    query: Some(query.to_string()),
+                    query: None,
                     target_uri: hits.iter().find(|h| h.injected).map(|h| h.memory_uri.clone()),
                     layer: Some(layer),
                     tokens_used: approx_tokens,
@@ -326,7 +368,13 @@ pub(crate) async fn call_tool_in_workspace(
             let explicit_uri = args.get("uri").and_then(Value::as_str);
             let route = resolve_route_for_agent(policy, &effective_cwd, Some(agent));
             let mut rerouted_from_category = None;
-            let uri = if let Some(uri) = explicit_uri {
+            let handoff = args.get("task_id").is_some();
+            let uri = if handoff {
+                if explicit_uri.is_some() || visibility != "shared" || category.is_some() || args.get("project").is_some() {
+                    return Err("Handoffs use the current project only. Omit uri, category, visibility and project.".into());
+                }
+                task_uri(&handoff_root(&route)?, &args)?
+            } else if let Some(uri) = explicit_uri {
                 uri.to_owned()
             } else {
                 let base_prefix = if visibility == "private" {
@@ -366,7 +414,7 @@ pub(crate) async fn call_tool_in_workspace(
                     local_signals.join(", ")
                 ));
             }
-            if !policy.global.capture_enabled {
+            if !policy.global.can_write() {
                 if let Some(db) = db {
                     let evt = RecallEvent {
                         id: Uuid::new_v4().to_string(),
@@ -383,7 +431,7 @@ pub(crate) async fn call_tool_in_workspace(
                     let _ = db.record_event_for_profile(&client.profile_key(), &evt);
                 }
                 return Ok(
-                    "Privacy Mode is enabled in OpenViking Desktop; memory write skipped."
+                    "Read-only mode is enabled in OpenViking Desktop; memory write skipped."
                         .to_string(),
                 );
             }
@@ -402,7 +450,7 @@ pub(crate) async fn call_tool_in_workspace(
             } else {
                 "shared"
             };
-            let mut prov = MemoryProvenance::new(agent.as_str(), scope_label, verified, 0.85);
+            let mut prov = MemoryProvenance::new(agent.as_str(), scope_label, verified, 0.0);
             prov.project = args
                 .get("project")
                 .and_then(Value::as_str)
@@ -418,6 +466,19 @@ pub(crate) async fn call_tool_in_workspace(
                 let machine = policy.global.machine_label.trim();
                 prov.machine = (!machine.is_empty()).then(|| machine.to_owned());
             }
+            let summary;
+            let content = if handoff {
+                let field = |key: &str| args[key].as_str().map(str::trim).filter(|v| !v.is_empty())
+                    .ok_or_else(|| format!("Handoff requires {key}"));
+                let branch = git_value(&effective_cwd, &["branch", "--show-current"]);
+                let commit = git_value(&effective_cwd, &["rev-parse", "--verify", "HEAD"]);
+                summary = format!(
+                    "# {}\nBranch: {branch}\nCommit: {commit}\nSource: {}\nSession: {}\n\n进度：{}\n决定：{}\n待确认：{}\n下一步：{}",
+                    field("task_id")?, field("source_ref")?, args["source_session"].as_str().unwrap_or("unknown"),
+                    field("content")?, field("decision")?, field("remaining")?, field("next_step")?,
+                );
+                summary.as_str()
+            } else { content };
             let enriched_content = render_with_provenance(content, &prov);
 
             let res = client
@@ -483,6 +544,30 @@ pub(crate) async fn call_tool_in_workspace(
     }
 }
 
+fn handoff_root(route: &ResolvedRoute) -> Result<String, String> {
+    if route.is_fallback_inbox {
+        return Err("Map the workspace before using task handoffs".into());
+    }
+    Ok(format!("{}handoffs/", route.target_resource_uri))
+}
+
+fn valid_task_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn task_uri(root: &str, args: &Value) -> Result<String, String> {
+    let id = args["task_id"].as_str().filter(|id| valid_task_id(id))
+        .ok_or("Use a task ID such as PR-42 (letters, digits, hyphens and underscores)")?;
+    Ok(format!("{root}{id}.md"))
+}
+
+fn git_value(cwd: &Path, args: &[&str]) -> String {
+    ov_core::platform::silent_command("git").current_dir(cwd).args(args).output()
+        .ok().filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|v| !v.is_empty()).unwrap_or_else(|| "unknown".into())
+}
+
 fn resolve_effective_cwd(args: &Value, fallback: &Path) -> PathBuf {
     let Some(raw) = args
         .get("cwd")
@@ -504,7 +589,8 @@ pub(crate) struct RecallContext {
     pub current_machine: Option<String>,
     pub current_env: Option<String>,
     pub scope_isolation_enabled: bool,
-    pub cross_project_penalty: f32,
+    resource: Option<String>,
+    peer: Option<String>,
 }
 
 impl RecallContext {
@@ -516,17 +602,45 @@ impl RecallContext {
             current_machine: (!machine.is_empty()).then(|| machine.to_owned()),
             current_env: detect_query_env(query).map(str::to_owned),
             scope_isolation_enabled: policy.budget.scope_isolation_enabled,
-            cross_project_penalty: policy.budget.cross_project_penalty,
+            resource: (!route.is_fallback_inbox).then(|| route.target_resource_uri.clone()),
+            peer: project_peer(route),
         }
     }
 
-    fn wrong_machine(&self, os: Option<&str>, machine: Option<&str>) -> bool {
-        self.scope_isolation_enabled
-            && (os.is_some_and(|os| {
-                !os.eq_ignore_ascii_case("any") && !os.eq_ignore_ascii_case(&self.current_os)
-            }) || machine.zip(self.current_machine.as_deref()).is_some_and(|(actual, current)| {
-                !actual.eq_ignore_ascii_case(current)
-            }))
+    fn scope_error(&self, uri: &str, project: Option<&str>, os: Option<&str>,
+                   machine: Option<&str>, env: Option<&str>) -> Option<&'static str> {
+        if !self.scope_isolation_enabled {
+            return None;
+        }
+        let mismatch = |value: &str, current: Option<&str>| {
+            !value.eq_ignore_ascii_case("any") && !current.is_some_and(|v| value.eq_ignore_ascii_case(v))
+        };
+        if machine.is_some_and(|v| mismatch(v, self.current_machine.as_deref()))
+            || os.is_some_and(|v| mismatch(v, Some(&self.current_os))) {
+            return Some("wrong_machine");
+        }
+        if project.is_some_and(|v| mismatch(v, self.current_project.as_deref()))
+            || (uri.contains("/resources/projects/") && !self.resource.as_ref().is_some_and(|r| uri.starts_with(r)))
+            || (uri.starts_with("viking://~/peers/project-") && !self.peer.as_ref().is_some_and(|p|
+                uri.starts_with(&format!("viking://~/peers/{p}/")))) {
+            return Some("wrong_project");
+        }
+        if env.zip(self.current_env.as_deref()).is_some_and(|(v, current)| mismatch(v, Some(current))) {
+            return Some("wrong_environment");
+        }
+        None
+    }
+
+    pub(crate) fn content_scope_error(&self, uri: &str, content: &str) -> Option<&'static str> {
+        let (p, _) = parse_frontmatter(content);
+        let p = p.as_ref();
+        self.scope_error(uri, p.and_then(|p| p.project.as_deref()), p.and_then(|p| p.os.as_deref()),
+                         p.and_then(|p| p.machine.as_deref()), p.and_then(|p| p.env.as_deref()))
+    }
+
+    fn candidate_scope_error(&self, item: &RecallCandidate) -> Option<&'static str> {
+        self.scope_error(&item.uri, item.project.as_deref(), item.os.as_deref(),
+                         item.machine.as_deref(), item.env.as_deref())
     }
 }
 
@@ -791,17 +905,21 @@ fn partition_candidates(
     let mut excluded_reasons: std::collections::HashMap<String, &'static str> =
         std::collections::HashMap::new();
     for item in candidates.iter() {
-        if ctx.wrong_machine(item.os.as_deref(), item.machine.as_deref()) {
-            excluded_reasons.insert(item.uri.clone(), "wrong_machine");
+        if let Some(reason) = ctx.candidate_scope_error(item) {
+            excluded_reasons.insert(item.uri.clone(), reason);
             continue;
         }
         let status = item.status.as_deref().unwrap_or_default();
+        if status.eq_ignore_ascii_case("deleted") {
+            excluded_reasons.insert(item.uri.clone(), "deleted");
+            continue;
+        }
         let is_sup = status.eq_ignore_ascii_case("superseded") || is_superseded(&item.snippet);
         let is_exp = respect_ttl_expiry
             && (status.eq_ignore_ascii_case("expired")
                 || item.expires_at.is_some_and(|ts| ts <= now_ts)
                 || is_expired(&item.snippet, now_ts));
-        if is_sup && excluded_reasons.get(&item.uri) != Some(&"wrong_machine") {
+        if is_sup && !excluded_reasons.contains_key(&item.uri) {
             excluded_reasons.insert(item.uri.clone(), "superseded");
         } else if is_exp {
             excluded_reasons.entry(item.uri.clone()).or_insert("expired");
@@ -811,31 +929,8 @@ fn partition_candidates(
     let ranked_all = rank_candidates(candidates);
     let mut kept = Vec::new();
     let mut dropped = Vec::new();
-    for mut item in ranked_all {
-        let original_score = item.score;
-        let mut reason = excluded_reasons.get(&item.uri).copied();
-        if reason.is_none() && ctx.scope_isolation_enabled {
-            if item.project.as_deref()
-                .zip(ctx.current_project.as_deref())
-                .is_some_and(|(project, current)| !project.eq_ignore_ascii_case(current))
-            {
-                item.score = (item.score - f64::from(ctx.cross_project_penalty)).max(0.0);
-                if original_score >= min_score && item.score < min_score {
-                    reason = Some("cross_project_demoted");
-                }
-            }
-            if item.env.as_deref()
-                .zip(ctx.current_env.as_deref())
-                .is_some_and(|(env, current)| {
-                    !env.eq_ignore_ascii_case("any") && !env.eq_ignore_ascii_case(current)
-                })
-            {
-                item.score = (item.score - 0.20).max(0.0);
-                if original_score >= min_score && item.score < min_score {
-                    reason = reason.or(Some("cross_env_demoted"));
-                }
-            }
-        }
+    for item in ranked_all {
+        let reason = excluded_reasons.get(&item.uri).copied();
         let reason = reason.or((item.score < min_score).then_some("below_min_score"));
         if let Some(reason) = reason {
             dropped.push(RecallHitRecord {
@@ -848,7 +943,6 @@ fn partition_candidates(
             kept.push(item);
         }
     }
-    kept.sort_by(|a, b| b.score.total_cmp(&a.score));
     (kept, dropped)
 }
 
@@ -870,24 +964,18 @@ async fn hydrate_candidate_scope(
     respect_ttl_expiry: bool,
     now_ts: i64,
 ) -> std::collections::HashMap<String, String> {
-    if !ctx.scope_isolation_enabled {
-        return std::collections::HashMap::new();
-    }
     let mut uris: Vec<(String, f64)> = Vec::new();
     for item in candidates.iter() {
         let status = item.status.as_deref().unwrap_or_default();
-        let already_excluded = ctx.wrong_machine(item.os.as_deref(), item.machine.as_deref())
+        let already_excluded = ctx.candidate_scope_error(item).is_some()
             || status.eq_ignore_ascii_case("superseded")
             || is_superseded(&item.snippet)
             || (respect_ttl_expiry
                 && (status.eq_ignore_ascii_case("expired")
                     || item.expires_at.is_some_and(|ts| ts <= now_ts)
                     || is_expired(&item.snippet, now_ts)));
-        let has_scope = item.project.is_some()
-            || item.machine.is_some()
-            || item.os.is_some()
-            || item.env.is_some();
-        if !already_excluded && item.score >= min_score && !has_scope {
+        // An indexed hit may still look active after a correction or deletion.
+        if !already_excluded && item.score >= min_score {
             if let Some(existing) = uris.iter_mut().find(|(uri, _)| uri == &item.uri) {
                 existing.1 = existing.1.max(item.score);
             } else {
@@ -903,19 +991,26 @@ async fn hydrate_candidate_scope(
     for (uri, _) in uris {
         let client = client.clone();
         set.spawn(async move {
-            let value = tokio::time::timeout_at(deadline, client.read_content(&uri, "l2"))
-                .await
-                .ok()?
-                .ok()?;
-            let content = extract_content_text(&value);
-            (!content.is_empty()).then_some((uri, content))
+            match tokio::time::timeout_at(deadline, client.read_content(&uri, "l2")).await {
+                Ok(Ok(value)) => Some((uri, Some(extract_content_text(&value)))),
+                Ok(Err(ov_core::ov_client::OvClientError::Api { status: 404, .. })) => Some((uri, None)),
+                _ => None,
+            }
         });
     }
 
     let mut l2_cache = std::collections::HashMap::new();
     while let Some(joined) = set.join_next().await {
-        if let Ok(Some((uri, content))) = joined {
-            l2_cache.insert(uri, content);
+        match joined {
+            Ok(Some((uri, Some(content)))) if !content.is_empty() => {
+                l2_cache.insert(uri, content);
+            }
+            Ok(Some((uri, None))) => {
+                for item in candidates.iter_mut().filter(|item| item.uri == uri) {
+                    item.status = Some("deleted".into());
+                }
+            }
+            _ => {}
         }
     }
 
@@ -955,20 +1050,18 @@ async fn hydrate_candidate_scope(
     l2_cache
 }
 
-/// Context Assembly II:
-/// 1. Hydrate missing scope metadata, deduplicate by URI, apply scope rules, and rank by adjusted score.
-/// 2. Reserve progressive L1/L2 expansion budget for the top hit BEFORE packing remaining L0 items.
-/// 3. Enforce per-category soft quotas (`category_quotas`) and total budget including formatting & IFC overhead.
+/// Enforce scope and lifecycle before packing results within one shared budget.
 pub(crate) async fn render_recall(
     client: &OvClient,
     mut candidates: Vec<RecallCandidate>,
     budget: &ov_core::policy::model::EffectiveBudget,
     ctx: &RecallContext,
-    category_quotas: &std::collections::HashMap<MemoryCategory, usize>,
     respect_ttl_expiry: bool,
     limit: Option<usize>,
 ) -> (String, String, Vec<RecallHitRecord>) {
     let now_ts = Utc::now().timestamp();
+    // Short-lived task progress is only retrieved by explicit task ID.
+    candidates.retain(|item| !item.uri.contains("/handoffs/"));
     let l2_cache = hydrate_candidate_scope(
         client,
         &mut candidates,
@@ -994,13 +1087,7 @@ pub(crate) async fn render_recall(
     let mut top_summary_only = false;
     let detail_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     while let Some(top) = ranked.peek() {
-        let selected = if budget.default_recall_layer == ContextLayer::L0
-            && top.score >= budget.auto_expand_l1_threshold as f64
-        {
-            ContextLayer::L1
-        } else {
-            budget.default_recall_layer
-        };
+        let selected = budget.default_recall_layer;
         if selected != ContextLayer::L0 {
             let fetched = if selected == ContextLayer::L2 {
                 if let Some(cached) = l2_cache.get(&top.uri) {
@@ -1023,12 +1110,8 @@ pub(crate) async fn render_recall(
                 .map(|value| extract_content_text(&value))
             };
             if let Some(content) = fetched {
-                let wrong_machine = ctx.scope_isolation_enabled
-                    && parse_frontmatter(&content).0.is_some_and(|p| {
-                        ctx.wrong_machine(p.os.as_deref(), p.machine.as_deref())
-                    });
-                let exclusion = if wrong_machine {
-                    Some("wrong_machine")
+                let exclusion = if let Some(reason) = ctx.content_scope_error(&top.uri, &content) {
+                    Some(reason)
                 } else if is_superseded(&content) {
                     Some("superseded")
                 } else if respect_ttl_expiry && is_expired(&content, now_ts) {
@@ -1050,7 +1133,7 @@ pub(crate) async fn render_recall(
                 let content = content.trim();
                 if !content.is_empty() {
                     let heading = if selected == ContextLayer::L1 {
-                        "Auto-Expanded L1 Overview"
+                        "L1 Overview"
                     } else {
                         "L2 Detail"
                     };
@@ -1093,8 +1176,6 @@ pub(crate) async fn render_recall(
 
     let mut text = String::new();
     let mut hits = Vec::new();
-    let mut cat_used: std::collections::HashMap<MemoryCategory, usize> =
-        std::collections::HashMap::new();
     let mut injected_count = 0usize;
     let max_items = budget.max_recall_items.max(1);
 
@@ -1102,34 +1183,17 @@ pub(crate) async fn render_recall(
         let formatted = format_candidate(&item, index != 0 || !top_summary_only);
         let entry_len = formatted.len() + 2;
         let within_limit = limit.map_or(true, |max| injected_count < max);
-        let within_category_quota = match item.category {
-            Some(cat) => {
-                if let Some(&quota_tokens) = category_quotas.get(&cat) {
-                    let quota_bytes = quota_tokens.saturating_mul(4);
-                    let used = *cat_used.get(&cat).unwrap_or(&0);
-                    used == 0 || used + entry_len <= quota_bytes
-                } else {
-                    true
-                }
-            }
-            None => true,
-        };
         let within_budget = text.len() + entry_len <= list_budget;
-        let injected = within_limit && injected_count < max_items && within_category_quota && within_budget;
+        let injected = within_limit && injected_count < max_items && within_budget;
         let reason = if injected {
             injected_count += 1;
             if !text.is_empty() {
                 text.push_str("\n\n");
             }
             text.push_str(&formatted);
-            if let Some(cat) = item.category {
-                *cat_used.entry(cat).or_insert(0) += entry_len;
-            }
             "injected"
         } else if !within_limit || injected_count >= max_items {
             "max_items_reached"
-        } else if !within_category_quota {
-            "category_quota"
         } else {
             "token_budget"
         };

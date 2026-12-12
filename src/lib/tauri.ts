@@ -2,6 +2,7 @@ import type {
   AgentId,
   AgentStatus,
   CaptureHealth,
+  Correction,
   ApplyReport,
   DreamingRun,
   LayeredContent,
@@ -45,6 +46,7 @@ let previewPolicy: PolicyConfig = {
   schema_version: 1,
   global: {
     capture_enabled: true,
+    privacy_mode: false,
     capture_commit_tokens: 0,
     active_profile: "default",
     default_visibility: "private",
@@ -92,9 +94,9 @@ let previewPolicy: PolicyConfig = {
         max_recall_tokens: 2500,
       },
       codex: { default_recall_layer: "l0", max_recall_tokens: 2000 },
-      pi: { default_recall_layer: "l1", max_recall_tokens: 3000 },
-      antigravity: { default_recall_layer: "l1", max_recall_tokens: 4000 },
-      "deepseek-harness": { default_recall_layer: "l1", max_recall_tokens: 3000 },
+      pi: { default_recall_layer: "l0", max_recall_tokens: 3000 },
+      antigravity: { default_recall_layer: "l0", max_recall_tokens: 4000 },
+      "deepseek-harness": { default_recall_layer: "l0", max_recall_tokens: 3000 },
     },
   },
   lifecycle: {
@@ -107,19 +109,19 @@ let previewPolicy: PolicyConfig = {
       patterns: "immutable",
     },
     archival: {
-      enabled: true,
+      enabled: false,
       stale_days: 45,
       min_hit_count: 1,
       archive_uri: "viking://~/archive/",
     },
     dreaming: {
-      enabled: true,
-      trigger: "schedule",
+      enabled: false,
+      trigger: "manual",
       cron: "0 3 * * *",
       session_threshold: 10,
-      dedupe_and_merge: true,
-      promote_hot_notes: true,
-      compile_wiki: true,
+      dedupe_and_merge: false,
+      promote_hot_notes: false,
+      compile_wiki: false,
       auto_snapshot_before_run: true,
       require_human_review: true,
       auto_apply_low_risk: false,
@@ -201,11 +203,11 @@ let previewChanges: PendingMemoryChange[] = [
 export const api = {
   async getCaptureHealth(): Promise<CaptureHealth> {
     if (isTauriRuntime()) return callTauri("get_capture_health");
-    return { pending: 0, sent: 0, uncertain_sessions: 0, extraction_tasks: [], last_error: null };
+    return { pending: 0, sent: 0, uncertain_sessions: 0, extraction_tasks: [], traces: [], last_error: null };
   },
   async syncCaptureNow(): Promise<CaptureHealth> {
     if (isTauriRuntime()) return callTauri("sync_capture_now");
-    return { pending: 0, sent: 0, uncertain_sessions: 0, extraction_tasks: [], last_error: null };
+    return { pending: 0, sent: 0, uncertain_sessions: 0, extraction_tasks: [], traces: [], last_error: null };
   },
   async getServerStatus(): Promise<ServerStatus> {
     if (isTauriRuntime()) return callTauri("get_server_status");
@@ -383,13 +385,13 @@ export const api = {
     return policy;
   },
 
-  async togglePrivacyMode(captureEnabled: boolean): Promise<PolicyConfig> {
+  async setMemoryMode(privacyMode: boolean, captureEnabled?: boolean): Promise<PolicyConfig> {
     if (isTauriRuntime()) {
-      return callTauri("toggle_privacy_mode", { captureEnabled });
+      return callTauri("set_memory_mode", { privacyMode, captureEnabled });
     }
     previewPolicy = {
       ...previewPolicy,
-      global: { ...previewPolicy.global, capture_enabled: captureEnabled },
+      global: { ...previewPolicy.global, privacy_mode: privacyMode, capture_enabled: captureEnabled ?? previewPolicy.global.capture_enabled },
     };
     return previewPolicy;
   },
@@ -471,11 +473,6 @@ export const api = {
     return { status: "ok", uri };
   },
 
-  async fsDelete(uri: string, recursive = false): Promise<unknown> {
-    if (isTauriRuntime()) return callTauri("fs_delete", { uri, recursive });
-    return { status: "ok", uri };
-  },
-
   async searchFind(
     query: string,
     targetUri?: string,
@@ -515,15 +512,31 @@ export const api = {
     if (isTauriRuntime()) return callTauri("read_uri_layers", { uri });
     return {
       uri,
+      profile_key: "preview",
       l0: `L0 摘要 (~80 tokens): ${uri} 的核心约束与索引摘要，供 Hook 自动召回快速过滤。`,
       l1: `## L1 概览 (~1.2k tokens)\n\n- 目标 URI: \`${uri}\`\n- 适用范围: 跨 Claude Code / Codex / pi / Antigravity 共享\n- 关键条目: 偏好规范、命名空间边界、回滚快照策略`,
       l2: `# ${uri.split("/").pop() || "Memory"}\n\n这里展示完整的 L2 原文 Markdown，支持在桌面端直接修改并通过 \`POST /api/v1/content/write\` 写回远端并刷新语义索引。`,
     };
   },
 
-  async writeUriContent(uri: string, content: string): Promise<unknown> {
-    if (isTauriRuntime()) return callTauri("write_uri_content", { uri, content });
-    return { status: "ok", uri };
+  async writeUriContent(uri: string, content: string | null, layers?: LayeredContent): Promise<Correction | null> {
+    if (isTauriRuntime()) return callTauri("write_uri_content", {
+      uri, content, original: layers?.l2 ?? null, profileKey: layers?.profile_key ?? null,
+    });
+    return layers ? { uri, snapshot: "preview" } : null;
+  },
+
+  async previewReplacement(original: string, replacement: string): Promise<string> {
+    if (isTauriRuntime()) return callTauri("preview_replacement", { original, replacement });
+    return `---\nstatus: superseded\nsuperseded_by: ${replacement}\n---\n${original}`;
+  },
+
+  async lastCorrection(): Promise<Correction | null> {
+    return isTauriRuntime() ? callTauri("last_correction") : null;
+  },
+
+  async undoCorrection({ uri, snapshot }: Correction): Promise<void> {
+    if (isTauriRuntime()) return callTauri("undo_correction", { uri, snapshot });
   },
 
   async listRecallEvents(agentFilter?: string): Promise<RecallEvent[]> {
@@ -624,6 +637,10 @@ export const api = {
         reason: "max_items_reached",
       },
     ];
+  },
+
+  async clearLegacyTranscripts(): Promise<number> {
+    return isTauriRuntime() ? callTauri("clear_legacy_transcripts") : 0;
   },
 
   async triggerDreaming(): Promise<[DreamingRun, PendingMemoryChange[]]> {

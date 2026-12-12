@@ -62,7 +62,7 @@ async fn main() -> anyhow::Result<()> {
             let client = OvClient::from_local_config()?;
             if profile.as_deref().is_some_and(|p| p != client.profile_key()) { return Ok(()); }
             let policy = PolicyStore::load_or_init()?;
-            if policy.global.capture_enabled {
+            if policy.global.can_write() {
                 let db = ov_core::dreaming::db::DesktopDb::open_default().map_err(anyhow::Error::msg)?;
                 let threshold = if profile.is_some() {policy.global.capture_commit_tokens} else {0};
                 let count = ov_core::capture::sync_capture(&db, &client, threshold, profile.is_none()).await.map_err(anyhow::Error::msg)?;
@@ -74,16 +74,25 @@ async fn main() -> anyhow::Result<()> {
             let policy = PolicyStore::load_or_init()?;
             let db = ov_core::dreaming::db::DesktopDb::open_default().map_err(anyhow::Error::msg)?;
             let doctor = matches!(command, Commands::Doctor);
-            if doctor {
+            if doctor && !policy.global.privacy_mode {
                 ov_core::capture::refresh_extraction_tasks(&db,&client).await.map_err(anyhow::Error::msg)?;
             }
+            let cfg = OvClient::load_cli_config()?;
+            let route = ov_core::policy::router::resolve_route(&policy, &std::env::current_dir()?);
             let mut out = serde_json::json!({
+                "account": cfg.account,
+                "user": cfg.user,
+                "project_peer": ov_core::policy::router::project_peer(&route),
+                "project": route.project_slug,
+                "resource_uri": route.target_resource_uri,
+                "route_source": route.matched_source,
                 "capture_queue": db.capture_health(&client.profile_key()).map_err(anyhow::Error::msg)?,
                 "profile": client.profile_key(),
                 "server_url": client.base_url(),
-                "capture_enabled": policy.global.capture_enabled,
+                "capture_enabled": policy.global.can_write(),
+                "privacy_mode": policy.global.privacy_mode,
             });
-            if doctor {
+            if doctor && !policy.global.privacy_mode {
                 out["server"] = serde_json::to_value(client.status().await)?;
                 out["agents"] = serde_json::to_value(ov_core::adapters::AdapterRegistry::new().detect_all())?;
             }

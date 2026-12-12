@@ -6,7 +6,6 @@ interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
   onSelectTab: (tab: NavTab) => void;
-  onTriggerDreaming: () => void;
   onTogglePrivacy: () => void;
 }
 
@@ -14,7 +13,6 @@ export function CommandPalette({
   open,
   onClose,
   onSelectTab,
-  onTriggerDreaming,
   onTogglePrivacy,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
@@ -22,12 +20,9 @@ export function CommandPalette({
 
   const actions = [
     { id: "agents", title: "切换到：本地 Agent 接入（Claude / Codex / pi / Antigravity / DeepSeek Harness）", run: () => onSelectTab("agents") },
-    { id: "explorer", title: "切换到：viking:// 记忆浏览器（L0 / L1 / L2 编辑）", run: () => onSelectTab("explorer") },
-    { id: "dreaming", title: "切换到：Dreaming 审核台（PR Diff 审批）", run: () => onSelectTab("dreaming") },
-    { id: "events", title: "切换到：实时召回/捕获事件流", run: () => onSelectTab("events") },
-    { id: "policy", title: "切换到：记忆策略中心（路由 / Token 预算 / 定时整理）", run: () => onSelectTab("policy") },
-    { id: "run-dream", title: "立即执行一次 Dreaming 后台整理", run: onTriggerDreaming },
-    { id: "privacy", title: "切换隐私模式（暂停/恢复自动捕获）", run: onTogglePrivacy },
+    { id: "explorer", title: "切换到：记忆（搜索、修改与撤销）", run: () => onSelectTab("explorer") },
+    { id: "policy", title: "切换到：设置（项目映射、召回记录与高级功能）", run: () => onSelectTab("policy") },
+    { id: "privacy", title: "切换隐私模式（暂停/恢复远端访问）", run: onTogglePrivacy },
   ].filter((a) => a.title.toLowerCase().includes(query.toLowerCase()));
 
   useEffect(() => {

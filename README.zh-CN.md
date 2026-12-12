@@ -22,7 +22,7 @@
 
 如果你日常会在 **Claude Code**、**Codex**、**pi** 和 **Antigravity（反重力 2.0）** 之间切换，每个 Agent 都有自己割裂的上下文，在一个工具里踩过的坑、定好的项目规范，换个工具又要从头讲一遍。
 
-**OpenViking Hub** 是一个跨平台桌面控制台，帮你把这些本地 Agent 一键接入同一个 [OpenViking](https://docs.openviking.ai/en/) 记忆服务：通过零依赖的纯 Rust 桥接引擎（`ov-bridge`）按预算精准召回记忆，并在后台通过 **Dreaming 整理流水线 + PR 式审核台**持续去重、纠错、瘦身和归档。
+**OpenViking Hub** 通过 Rust 桥接程序 `ov-bridge` 把本地 Agent 接入同一个 [OpenViking](https://docs.openviking.ai/en/) 服务，让不同工作区共享项目经验，按任务接手进度。
 
 ```mermaid
 flowchart LR
@@ -34,7 +34,7 @@ flowchart LR
   end
 
   Bridge["ov-bridge<br/>纯 Rust 单文件桥接<br/>(stdio MCP + 生命周期 Hooks)"]
-  Hub["OpenViking Hub<br/>桌面控制台 & Dreaming 引擎<br/>(Tauri v2 + SQLite)"]
+  Hub["OpenViking Hub<br/>桌面控制台<br/>(Tauri v2 + SQLite)"]
   Server["OpenViking Server<br/>记忆库 · 项目资源 · 快照 · Wiki"]
 
   Agents <--> Bridge
@@ -84,11 +84,11 @@ flowchart LR
 > 如果只想先体验界面，直接运行 `npm run dev` 即可进入零后端 Mock 预览模式。
 
 ### 3. 一键接入本地 Agent
-进入 **Agents** 页面，勾选本机已安装的 Agent（Claude Code、Codex、pi、Antigravity 或 WSL 发行版），点击 **一键接入**：
+进入 **连接** 页面，勾选本机已安装的 Agent（Claude Code、Codex、pi、Antigravity 或 WSL 发行版），点击 **一键接入**：
 - 内置 `ov-bridge` 单文件二进制会自动释放至 `~/.openviking/bin/`，**无需宿主机安装 Node.js、`npx`、Python 或 Bash**。
-- 之后像平时一样写代码即可：项目作用域自动路由、对话记忆按预算精准注入、后台定期整理沉淀。
+- 在两端项目目录运行 `ov-bridge doctor`，核对服务地址、账号、用户、资源目录与 `project_peer`。未识别项目时，先在设置中添加目录映射，或配置 `RESOURCE_POLICY.md`。
 
-> **隐私说明**：捕获管线不做入库前密钥脱敏；处理敏感仓库或隐私对话时，可在侧边栏或系统托盘秒切 **隐私模式**。隐私期间的轮次会写入 `skipped` 占位水位线，关闭隐私模式后绝不会补录历史私密对话。
+> 捕获不会自动脱敏。旧版暂停捕获升级为只读，暂停写入和同步，查询仍会发到服务端。隐私模式暂停所有远端记忆请求。跳过的轮次只保留排除标识，恢复时不补传。
 
 ---
 
@@ -96,22 +96,25 @@ flowchart LR
 
 ### 1. 精准上下文组装与安全防注入
 - **宁缺毋滥的召回门控**：内置最低相似度阈值（`min_recall_score`，默认 `0.60`）与单次最大条数上限（`max_recall_items`，默认 `3`），避免松散匹配干扰 Agent 注意力。
-- **分层预算与按类配额**：支持按 Agent 配置 Token 预算与 L0/L1/L2 默认层级，高分命中自动从 L0 展开至 L1，并支持六类记忆（`profile`、`preferences`、`entities`、`events`、`cases`、`patterns`）独立配额。
+- 默认使用 L0 摘要，按相关度、条数和总预算选取。项目、机器和明确的环境冲突会被过滤。用 `read_uri` 按需读取 L1 或 L2。
 - **IFC 只读数据边界**：所有召回记忆均包裹在 `<openviking_memory_reference readonly="true">` 中并转义闭合标签，防止恶意记忆文本劫持 Agent 指令。
 - **规则文件写保护**：`CLAUDE.md`、`AGENTS.md`、`.cursorrules`、`.agents/rules/**` 默认只读保护，沉淀流程绝不覆盖。
 
-### 2. Dreaming 后台演化与 PR 式审核台
-支持 Cron 定时、累计会话数阈值或手动触发后台整理，所有提案先暂存本地 SQLite，提供逐行 Diff、键盘流审批（`J/K/A/X/E/⌘↵`）与在线编辑终稿：
-- **5 类知识关系演化**：将语义重合记忆归类为 `DUPLICATES`、`UPDATES`、`EXTENDS`、`CONFLICTS`（强制高风险、永不自动归档）和 `DERIVES`，支持零成本确定性模式、复用本机 CLI（`claude -p` / `codex exec`）或 OpenAI 兼容端点（如 Ollama）。
-- **版本替代链（`superseded`）**：被更新的旧事实归档至 `archive/merged-*` 并标记 `status: superseded` 与 `superseded_by`，保留完整溯源且不再污染召回。
-- **顶层索引自动瘦身（`DemoteFromIndex`）**：对长期未命中或篇幅过长的 `index_priority: high` 条目自动生成降级提案，启动层对超长条目自动折叠为单行索引链接。
-- **基于本地转录的增量事实验证**：按水位线增量扫描近期变动笔记，并对照本地已提交对话记录交叉核验（自动排除隐私 `skipped` 轮次），及时发现并修正 Agent 当场记错的结论。
-- **事件型记忆 TTL 自动过期**：支持 Frontmatter `expires_at`（及可选 `events` 默认 TTL），到期记忆在召回侧即时屏蔽，Dreaming 自动归档至 `archive/expired-*`。
-- **快照与防漂移回滚**：落盘前自动创建 OpenViking Snapshot 并校验 SHA-256 `base_hash`，支持整批按文件一键回滚。
+### 2. 跨设备交接
 
-### 3. 实时观测与多实例管理
-- 实时动态展示 Agent 与远端记忆库之间的信息流拓扑、召回延迟、Token 消耗及命中记录。
-- 内置虚拟文件系统浏览器，直接查看任意记忆的 L0 / L1 / L2 分层内容与 Frontmatter 血统元数据。
+在同一个项目中向支持 MCP 的 Agent 明确提出交接。以下是工具参数示例。每个任务号保留最新一份进度。
+
+```json
+{"name":"remember","arguments":{"task_id":"PR-42","content":"已修改回调处理","decision":"锁会过期，改用业务幂等键","remaining":"并发测试","next_step":"核对数据库迁移","source_ref":"PR-42","source_session":"session-A"}}
+```
+
+在另一端用 `recall` 和 `{"list_tasks":true}` 查看任务号，选定后传 `{"task_id":"PR-42"}`。交接会记录当前分支和提交，版本不一致时提示核对。代码文件仍需通过 Git 共享。
+
+### 3. 诊断与纠错
+
+- 在连接页查看同步队列、远端会话和提取任务。设置中的召回记录可核对命中与注入情况。缺少关联标识时无法确认来源。
+- 在记忆页搜索、编辑、标记替代或删除。确认前查看差异，写入前核对远端原文并创建单条快照。每个连接可撤销最近一次修改或删除。若内容已变化，请重新读取。此功能依赖服务端快照支持。
+- 升级后停用定时及按会话数整理、自动应用、冷热和大小归档。已提交对话不再新增校验副本。可在设置中清理旧副本，查看历史快照或手动整理收件箱。
 
 ---
 

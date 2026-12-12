@@ -1,12 +1,8 @@
 mod commands;
 
 use ov_core::dreaming::db::DesktopDb;
-use ov_core::dreaming::engine::run_dreaming;
-use ov_core::ov_client::OvClient;
 use ov_core::platform::PlatformPaths;
-use ov_core::policy::model::DreamingTrigger;
-use ov_core::policy::store::{normalize_cron, PolicyStore};
-use std::str::FromStr;
+use ov_core::policy::store::PolicyStore;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager};
@@ -33,19 +29,12 @@ pub fn run() {
             let privacy_item = MenuItem::with_id(
                 app,
                 "toggle_privacy",
-                "切换隐私模式（暂停捕获）",
-                true,
-                None::<&str>,
-            )?;
-            let dream_item = MenuItem::with_id(
-                app,
-                "run_dreaming",
-                "立即执行 Dreaming 整理",
+                "切换隐私模式（暂停所有记忆访问）",
                 true,
                 None::<&str>,
             )?;
             let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open_item, &privacy_item, &dream_item, &quit_item])?;
+            let menu = Menu::with_items(app, &[&open_item, &privacy_item, &quit_item])?;
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
@@ -58,29 +47,11 @@ pub fn run() {
                         }
                     }
                     "toggle_privacy" => {
-                        if let Ok(mut policy) = PolicyStore::load_or_init() {
-                            policy.global.capture_enabled = !policy.global.capture_enabled;
-                            let _ = PolicyStore::save(&policy);
-                            let _ =
-                                app.emit("policy://privacy-changed", policy.global.capture_enabled);
-                        }
-                    }
-                    "run_dreaming" => {
-                        let handle = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            if let (Ok(client), Ok(db), Ok(policy)) = (
-                                OvClient::from_local_config(),
-                                DesktopDb::open_default(),
-                                PolicyStore::load_or_init(),
-                            ) {
-                                if let Ok((run, staged)) =
-                                    run_dreaming(&client, &db, &policy, "tray_manual").await
-                                {
-                                    let _ =
-                                        handle.emit("dreaming://completed", (run, staged.len()));
-                                }
+                        if let Ok(policy) = PolicyStore::load_or_init() {
+                            if commands::set_memory_mode(!policy.global.privacy_mode, None).is_ok() {
+                                let _ = app.emit("policy://privacy-changed", ());
                             }
-                        });
+                        }
                     }
                     "quit" => {
                         app.exit(0);
@@ -111,67 +82,6 @@ pub fn run() {
             }
             let _tray = tray_builder.build(app)?;
 
-            let app_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let mut last_poll = chrono::Utc::now();
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                    let now = chrono::Utc::now();
-                    let since = std::mem::replace(&mut last_poll, now);
-                    let Ok(policy) = PolicyStore::load_or_init() else {
-                        continue;
-                    };
-                    let dreaming = &policy.lifecycle.dreaming;
-                    if !dreaming.enabled || dreaming.trigger == DreamingTrigger::Manual {
-                        continue;
-                    }
-                    let (Ok(client), Ok(db)) =
-                        (OvClient::from_local_config(), DesktopDb::open_default())
-                    else {
-                        continue;
-                    };
-                    let profile_key = client.profile_key();
-                    let source = match dreaming.trigger {
-                        DreamingTrigger::Schedule => {
-                            let expr = normalize_cron(&dreaming.cron);
-                            let Ok(schedule) = cron::Schedule::from_str(&expr) else {
-                                continue;
-                            };
-                            let Some(slot) =
-                                schedule.after(&since).take_while(|at| *at <= now).last()
-                            else {
-                                continue;
-                            };
-                            if !matches!(
-                                db.claim_schedule_slot(&profile_key, slot.timestamp()),
-                                Ok(true)
-                            ) {
-                                continue;
-                            }
-                            "schedule"
-                        }
-                        DreamingTrigger::SessionThreshold => {
-                            let Ok(runs) = db.list_runs_for_profile(&profile_key, 1) else {
-                                continue;
-                            };
-                            let last_ts = runs.first().map_or(0, |run| run.started_at);
-                            let Ok(new_sessions) = db.count_sessions_since(&profile_key, last_ts) else {
-                                continue;
-                            };
-                            if new_sessions < i64::from(dreaming.session_threshold) {
-                                continue;
-                            }
-                            "session_threshold"
-                        }
-                        DreamingTrigger::Manual => continue,
-                    };
-
-                    if let Ok((run, staged)) = run_dreaming(&client, &db, &policy, source).await {
-                        let _ = app_handle.emit("dreaming://completed", (run, staged.len()));
-                    }
-                }
-            });
-
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -189,16 +99,19 @@ pub fn run() {
             commands::import_legacy_memory,
             commands::get_policy,
             commands::save_policy,
-            commands::toggle_privacy_mode,
+            commands::set_memory_mode,
             commands::fs_ls,
             commands::fs_mkdir,
-            commands::fs_delete,
+            commands::last_correction,
+            commands::undo_correction,
+            commands::preview_replacement,
             commands::search_find,
             commands::read_uri_layers,
             commands::write_uri_content,
             commands::list_recall_events,
             commands::list_recall_hits,
             commands::trigger_dreaming,
+            commands::clear_legacy_transcripts,
             commands::list_dreaming_runs,
             commands::list_pending_changes,
             commands::update_change_decision,

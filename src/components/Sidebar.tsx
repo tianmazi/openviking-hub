@@ -1,19 +1,15 @@
 import {
-  Activity,
   Bot,
   FolderTree,
-  GitPullRequestDraft,
   Search,
   Server,
   Settings2,
-  ShieldAlert,
-  ShieldCheck,
   Sliders,
   Sparkles,
 } from "lucide-react";
 import type { ProfileStore, ServerStatus } from "../types/openviking";
 
-export type NavTab = "agents" | "explorer" | "dreaming" | "events" | "policy";
+export type NavTab = "agents" | "explorer" | "dreaming" | "events" | "policy" | "tree";
 
 interface SidebarProps {
   activeTab: NavTab;
@@ -22,9 +18,8 @@ interface SidebarProps {
   profiles: ProfileStore | null;
   onSwitchProfile: (name: string) => void;
   onManageProfiles: () => void;
-  captureEnabled: boolean;
-  onTogglePrivacy: () => void;
-  pendingDreamCount: number;
+  mode: "normal" | "readonly" | "private";
+  onMode: (mode: SidebarProps["mode"]) => void;
   connectedAgentsCount: number;
   totalAgentsCount: number;
   maxRecallTokens: number;
@@ -38,27 +33,24 @@ export function Sidebar({
   profiles,
   onSwitchProfile,
   onManageProfiles,
-  captureEnabled,
-  onTogglePrivacy,
-  pendingDreamCount,
+  mode,
+  onMode,
   connectedAgentsCount,
   totalAgentsCount,
   maxRecallTokens,
   onOpenPalette,
 }: SidebarProps) {
+  const captureEnabled = mode === "normal";
   const isMac =
     typeof navigator !== "undefined" &&
     /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
   const shortcutLabel = isMac ? "⌘K" : "Ctrl+K";
 
-  // 3-state semantic top ambient rim: Privacy (amber) > Pending Dreaming (indigo) > Online (emerald) / Offline (rose)
   const rimGradient = !captureEnabled
     ? "from-amber-400/75 via-amber-500/25 to-transparent"
     : !serverStatus?.reachable
       ? "from-rose-400/70 via-rose-500/20 to-transparent"
-      : pendingDreamCount > 0
-        ? "from-indigo-400/80 via-violet-400/30 to-transparent"
-        : "from-emerald-400/65 via-sky-400/25 to-transparent";
+      : "from-emerald-400/65 via-sky-400/25 to-transparent";
 
   const agentRatio =
     totalAgentsCount > 0 ? Math.max(12, Math.round((connectedAgentsCount / totalAgentsCount) * 100)) : 0;
@@ -72,18 +64,10 @@ export function Sidebar({
     id: NavTab;
     label: string;
     icon: typeof Bot;
-    badge?: number;
   }> = [
-    { id: "agents", label: "本地 Agent 接入", icon: Bot },
-    { id: "explorer", label: "viking:// 记忆浏览器", icon: FolderTree },
-    {
-      id: "dreaming",
-      label: "Dreaming 审核台",
-      icon: GitPullRequestDraft,
-      badge: pendingDreamCount > 0 ? pendingDreamCount : undefined,
-    },
-    { id: "events", label: "实时召回事件流", icon: Activity },
-    { id: "policy", label: "记忆策略中心", icon: Sliders },
+    { id: "agents", label: "连接", icon: Bot },
+    { id: "explorer", label: "记忆", icon: FolderTree },
+    { id: "policy", label: "设置", icon: Sliders },
   ];
 
   return (
@@ -186,11 +170,6 @@ export function Sidebar({
                   <Icon className={`w-4 h-4 ${active ? "text-indigo-300" : "text-zinc-500"}`} />
                   {item.label}
                 </span>
-                {item.badge !== undefined && (
-                  <span className="px-1.5 py-0.5 text-[10px] font-mono rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                    {item.badge}
-                  </span>
-                )}
               </button>
             );
           })}
@@ -201,14 +180,14 @@ export function Sidebar({
         {/* Compact Optical Memory Status Vial */}
         <button
           type="button"
-          onClick={() => onSelectTab("events")}
+          onClick={() => onSelectTab("agents")}
           className="w-full text-left p-2.5 rounded-xl bg-surface-2/70 hover:bg-surface-2 border border-border-subtle transition-colors space-y-2"
-          title="点击打开实时召回事件流与 Context Inspector"
+          title="查看连接与同步记录"
         >
           <div className="flex items-center justify-between text-[10px]">
             <span className="inline-flex items-center gap-1 text-zinc-400 font-medium">
               <Sparkles className="w-3 h-3 text-indigo-400" />
-              记忆控制面状态
+              Agent 连接状态
             </span>
             <span className="font-mono text-zinc-300">
               {connectedAgentsCount}/{totalAgentsCount || 4} Agents
@@ -245,28 +224,16 @@ export function Sidebar({
           </div>
           <div className="flex items-center justify-between font-mono text-[10px] text-zinc-500">
             <span>预算 {maxRecallTokens} tok</span>
-            <span>{pendingDreamCount > 0 ? `${pendingDreamCount} 待审提案` : "队列清空"}</span>
+
           </div>
         </button>
 
-        <button
-          onClick={onTogglePrivacy}
-          className={`w-full flex items-center justify-between px-3 py-2 rounded-lg border text-xs transition-colors ${
-            captureEnabled
-              ? "bg-surface-2 border-border-subtle text-zinc-300 hover:bg-surface-3"
-              : "bg-amber-500/15 border-amber-500/30 text-amber-200 shadow-[inset_0_1px_0_rgba(251,191,36,0.18)]"
-          }`}
-        >
-          <span className="flex items-center gap-2 font-medium">
-            {captureEnabled ? (
-              <ShieldCheck className="w-4 h-4 text-emerald-400" />
-            ) : (
-              <ShieldAlert className="w-4 h-4 text-amber-400" />
-            )}
-            {captureEnabled ? "自动捕获已开启" : "隐私模式（只读）"}
-          </span>
-          <span className="text-[10px] text-zinc-500">切换</span>
-        </button>
+        <select aria-label="记忆访问模式" value={mode} onChange={e => onMode(e.target.value as SidebarProps["mode"])}
+          className="w-full rounded-lg bg-surface-2 p-2 text-xs text-zinc-200">
+          <option value="normal">正常（自动捕获）</option>
+          <option value="readonly">只读（允许远端查询）</option>
+          <option value="private">隐私（暂停远端访问）</option>
+        </select>
       </div>
     </aside>
   );

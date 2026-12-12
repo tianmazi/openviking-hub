@@ -55,6 +55,16 @@ export interface CaptureHealth {
   sent: number;
   uncertain_sessions: number;
   extraction_tasks: [string, string][];
+  traces: {
+    session_key: string;
+    agent: string;
+    resource_uri: string;
+    remote_id: string | null;
+    delivery: string;
+    task_id: string | null;
+    extraction: string | null;
+    messages: number;
+  }[];
   last_error: string | null;
 }
 
@@ -95,6 +105,7 @@ export interface PolicyConfig {
   schema_version: number;
   global: {
     capture_enabled: boolean;
+    privacy_mode: boolean;
     capture_commit_tokens: number;
     active_profile: string;
     default_visibility: VisibilityScope;
@@ -158,7 +169,13 @@ export interface PolicyConfig {
   };
 }
 
+export interface Correction {
+  uri: string;
+  snapshot: string;
+}
+
 export interface LayeredContent {
+  profile_key: string;
   uri: string;
   l0: string;
   l1: string;

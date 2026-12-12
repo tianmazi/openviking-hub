@@ -2720,6 +2720,7 @@ dependencies = [
  "chrono",
  "clap",
  "ov-core",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

@@ -30,6 +30,8 @@ impl Default for PolicyConfig {
 #[serde(default)]
 pub struct GlobalPolicy {
     pub capture_enabled: bool,
+    /// Overrides capture and recall without changing the user's previous read-only preference.
+    pub privacy_mode: bool,
     /// Approximate queued tokens before sync; 0 commits every completed turn.
     pub capture_commit_tokens: u64,
     pub active_profile: String,
@@ -38,10 +40,17 @@ pub struct GlobalPolicy {
     pub machine_label: String,
 }
 
+impl GlobalPolicy {
+    pub fn can_write(&self) -> bool {
+        self.capture_enabled && !self.privacy_mode
+    }
+}
+
 impl Default for GlobalPolicy {
     fn default() -> Self {
         Self {
             capture_enabled: true,
+            privacy_mode: false,
             capture_commit_tokens: 0,
             active_profile: "default".to_string(),
             default_visibility: VisibilityScope::Private,
@@ -158,7 +167,7 @@ impl Default for BudgetPolicy {
             AgentBudgetOverride {
                 startup_max_lines: None,
                 startup_max_bytes: None,
-                default_recall_layer: Some(ContextLayer::L1),
+                default_recall_layer: Some(ContextLayer::L0),
                 max_recall_tokens: Some(3000),
             },
         );
@@ -167,7 +176,7 @@ impl Default for BudgetPolicy {
             AgentBudgetOverride {
                 startup_max_lines: None,
                 startup_max_bytes: None,
-                default_recall_layer: Some(ContextLayer::L1),
+                default_recall_layer: Some(ContextLayer::L0),
                 max_recall_tokens: Some(4000),
             },
         );
@@ -176,7 +185,7 @@ impl Default for BudgetPolicy {
             AgentBudgetOverride {
                 startup_max_lines: None,
                 startup_max_bytes: None,
-                default_recall_layer: Some(ContextLayer::L1),
+                default_recall_layer: Some(ContextLayer::L0),
                 max_recall_tokens: Some(3000),
             },
         );
@@ -458,8 +467,8 @@ pub struct DreamingPolicy {
 impl Default for DreamingPolicy {
     fn default() -> Self {
         Self {
-            enabled: true,
-            trigger: DreamingTrigger::Schedule,
+            enabled: false,
+            trigger: DreamingTrigger::Manual,
             cron: "0 3 * * *".to_string(),
             session_threshold: 10,
             dedupe_and_merge: true,
@@ -622,5 +631,20 @@ impl KnowledgeRelation {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_read_only_survives_privacy_toggle() {
+        let mut cfg: GlobalPolicy = toml::from_str("capture_enabled = false").unwrap();
+        assert!(!cfg.privacy_mode && !cfg.can_write());
+        cfg.privacy_mode = true;
+        assert!(!cfg.can_write());
+        cfg.privacy_mode = false;
+        assert!(!cfg.can_write());
     }
 }

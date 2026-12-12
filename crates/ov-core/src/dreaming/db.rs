@@ -236,6 +236,14 @@ impl DesktopDb {
             "#,
         )
         .map_err(|e| e.to_string())?;
+        let has_task_id: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('capture_outbox') WHERE name='task_id')",
+            [], |r| r.get(0),
+        ).map_err(|e| e.to_string())?;
+        if !has_task_id {
+            tx.execute("ALTER TABLE capture_outbox ADD COLUMN task_id TEXT", [])
+                .map_err(|e| e.to_string())?;
+        }
         if !had_privacy_exclusions {
             // Legacy session hashes include the route and cannot be reversed. Honor their
             // skipped event keys across routes, even when the original route is unknown.
@@ -804,6 +812,12 @@ impl DesktopDb {
         Ok(())
     }
 
+    pub fn clear_legacy_transcripts(&self, profile_key: &str) -> Result<usize, String> {
+        self.lock_conn()?.execute(
+            "DELETE FROM committed_transcript_evidence WHERE profile_key = ?1", [profile_key],
+        ).map_err(|e| e.to_string())
+    }
+
     pub fn recent_committed_transcripts_for_profile(
         &self,
         profile_key: &str,
@@ -1184,7 +1198,8 @@ mod tests {
         assert!(db.claim_schedule_slot("a", 100).unwrap());
         let conn = db.lock_conn().unwrap();
         conn.execute_batch(
-            "DROP TABLE privacy_exclusions;
+            "ALTER TABLE capture_outbox DROP COLUMN task_id;
+             DROP TABLE privacy_exclusions;
              INSERT INTO capture_outbox (profile_key, session_key, event_key, role, content, state)
              VALUES ('old-profile', 'old-route-hash', 'private-event', 'user', '', 'skipped');",
         ).unwrap();
@@ -1192,6 +1207,7 @@ mod tests {
         drop(db);
 
         let db = DesktopDb::open(&path).unwrap();
+        assert!(db.capture_health("old-profile").unwrap().traces.is_empty());
         assert!(db.is_privacy_excluded("new-route-hash", "private-event").unwrap());
         assert!(!db.claim_schedule_slot("a", 100).unwrap());
         assert!(!db.claim_schedule_slot("a", 99).unwrap());

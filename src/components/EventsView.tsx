@@ -14,12 +14,10 @@ import {
 } from "lucide-react";
 import { api } from "../lib/tauri";
 import type {
-  AgentStatus,
   RecallEvent,
   RecallHitRecord,
   ServerStatus,
 } from "../types/openviking";
-import { MemoryFlowCanvas } from "./MemoryFlowCanvas";
 
 const AGENT_FILTERS = [
   { id: "", label: "全部 Agent" },
@@ -40,7 +38,7 @@ const REASON_META: Record<string, { label: string; cls: string }> = {
     cls: "bg-emerald-500/15 text-emerald-300 border border-emerald-500/25",
   },
   injected_l1: {
-    label: "已注入 (自动展开 L1)",
+    label: "已注入 (L1)",
     cls: "bg-emerald-500/20 text-emerald-200 border border-emerald-500/35",
   },
   injected_l2: {
@@ -63,6 +61,9 @@ const REASON_META: Record<string, { label: string; cls: string }> = {
     label: "非本机/系统不匹配",
     cls: "bg-rose-500/15 text-rose-300 border border-rose-500/25",
   },
+  deleted: { label: "已删除", cls: "text-zinc-400" },
+  wrong_project: { label: "其他项目", cls: "text-amber-400" },
+  wrong_environment: { label: "环境不匹配", cls: "text-amber-400" },
   cross_project_demoted: {
     label: "跨项目降权拦截",
     cls: "bg-indigo-500/15 text-indigo-300 border border-indigo-500/25",
@@ -89,12 +90,7 @@ const REASON_META: Record<string, { label: string; cls: string }> = {
   },
 };
 
-interface EventsViewProps {
-  agents: AgentStatus[];
-  captureEnabled: boolean;
-}
-
-export function EventsView({ agents, captureEnabled }: EventsViewProps) {
+export function EventsView() {
   const [agentFilter, setAgentFilter] = useState("");
   const [events, setEvents] = useState<RecallEvent[]>([]);
   const [status, setStatus] = useState<ServerStatus | null>(null);
@@ -171,7 +167,7 @@ export function EventsView({ agents, captureEnabled }: EventsViewProps) {
         <div>
           <h1 className="text-lg font-semibold text-zinc-100">实时召回事件流与 Context Inspector</h1>
           <p className="text-xs text-zinc-400 mt-0.5">
-            追踪每个 Agent 通过 <code className="font-mono text-indigo-300">ov-bridge</code> 触发的 Recall / Capture；点击任意事件展开召回透视，查看候选 URI、相似度与注入/跳过原因。
+            追踪每个 Agent 通过 <code className="font-mono text-indigo-300">ov-bridge</code> 触发的 Recall / Capture；展开事件可查看检索命中、相似度和跳过原因。已注入仅表示送入上下文，无法确认 Agent 是否采用。
           </p>
         </div>
         <button
@@ -182,14 +178,6 @@ export function EventsView({ agents, captureEnabled }: EventsViewProps) {
           刷新
         </button>
       </div>
-
-      {/* Live Animated Data-Flow Beam Canvas */}
-      <MemoryFlowCanvas
-        agents={agents}
-        events={events}
-        captureEnabled={captureEnabled}
-        serverReachable={status?.reachable ?? false}
-      />
 
       {/* Observer & Runtime Telemetry Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
