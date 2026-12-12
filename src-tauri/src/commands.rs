@@ -141,7 +141,11 @@ pub fn get_policy() -> Result<PolicyConfig, String> {
 }
 
 #[tauri::command]
-pub fn save_policy(policy: PolicyConfig) -> Result<PolicyConfig, String> {
+pub fn save_policy(mut policy: PolicyConfig) -> Result<PolicyConfig, String> {
+    // A draft opened before a tray change cannot turn capture back on.
+    let current = PolicyStore::load_or_init().map_err(|e| e.to_string())?;
+    policy.global.privacy_mode = current.global.privacy_mode;
+    policy.global.capture_enabled = current.global.capture_enabled;
     PolicyStore::save(&policy).map_err(|e| e.to_string())?;
     Ok(policy)
 }
@@ -230,6 +234,12 @@ pub fn list_recall_hits(event_id: String) -> Result<Vec<RecallHitRecord>, String
     let client = OvClient::from_local_config().map_err(|e| e.to_string())?;
     let db = DesktopDb::open_default()?;
     db.list_recall_hits_for_profile_event(&client.profile_key(), &event_id)
+}
+
+#[tauri::command]
+pub fn clear_legacy_transcripts() -> Result<usize, String> {
+    let client = OvClient::from_local_config().map_err(|e| e.to_string())?;
+    DesktopDb::open_default()?.clear_legacy_transcripts(&client.profile_key())
 }
 
 #[tauri::command]

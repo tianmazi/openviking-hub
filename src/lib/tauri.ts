@@ -108,19 +108,19 @@ let previewPolicy: PolicyConfig = {
       patterns: "immutable",
     },
     archival: {
-      enabled: true,
+      enabled: false,
       stale_days: 45,
       min_hit_count: 1,
       archive_uri: "viking://~/archive/",
     },
     dreaming: {
-      enabled: true,
-      trigger: "schedule",
+      enabled: false,
+      trigger: "manual",
       cron: "0 3 * * *",
       session_threshold: 10,
-      dedupe_and_merge: true,
-      promote_hot_notes: true,
-      compile_wiki: true,
+      dedupe_and_merge: false,
+      promote_hot_notes: false,
+      compile_wiki: false,
       auto_snapshot_before_run: true,
       require_human_review: true,
       auto_apply_low_risk: false,
@@ -625,6 +625,10 @@ export const api = {
         reason: "max_items_reached",
       },
     ];
+  },
+
+  async clearLegacyTranscripts(): Promise<number> {
+    return isTauriRuntime() ? callTauri("clear_legacy_transcripts") : 0;
   },
 
   async triggerDreaming(): Promise<[DreamingRun, PendingMemoryChange[]]> {

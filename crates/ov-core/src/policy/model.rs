@@ -467,8 +467,8 @@ pub struct DreamingPolicy {
 impl Default for DreamingPolicy {
     fn default() -> Self {
         Self {
-            enabled: true,
-            trigger: DreamingTrigger::Schedule,
+            enabled: false,
+            trigger: DreamingTrigger::Manual,
             cron: "0 3 * * *".to_string(),
             session_threshold: 10,
             dedupe_and_merge: true,

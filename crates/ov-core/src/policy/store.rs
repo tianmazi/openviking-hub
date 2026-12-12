@@ -27,7 +27,8 @@ impl PolicyStore {
     pub fn load_or_init() -> Result<PolicyConfig, PolicyStoreError> {
         let path = Self::policy_path()?;
         if !path.exists() {
-            let default_cfg = PolicyConfig::default();
+            let mut default_cfg = PolicyConfig::default();
+            Self::normalize_legacy(&mut default_cfg);
             Self::save(&default_cfg)?;
             return Ok(default_cfg);
         }
@@ -41,6 +42,23 @@ impl PolicyStore {
     }
 
     pub(crate) fn normalize_legacy(cfg: &mut PolicyConfig) {
+        // Keep legacy settings readable, but only allow manual inbox sorting.
+        use super::model::{DreamingTrigger, ReflectorMode};
+        cfg.lifecycle.archival.enabled = false;
+        let d = &mut cfg.lifecycle.dreaming;
+        d.enabled = false;
+        d.trigger = DreamingTrigger::Manual;
+        d.auto_apply_low_risk = false;
+        d.require_human_review = true;
+        d.auto_snapshot_before_run = true;
+        d.promote_hot_notes = false;
+        d.demote_cold_index = false;
+        d.compile_wiki = false;
+        d.verify_against_transcripts = false;
+        d.dedupe_and_merge = false;
+        d.reclassify_misplaced = false;
+        d.reflector_mode = ReflectorMode::Deterministic;
+
         if !cfg.budget.min_recall_score.is_finite() {
             cfg.budget.min_recall_score = 0.6;
         } else {
@@ -210,4 +228,16 @@ mod tests {
         assert_eq!(cfg.lifecycle.archival.episode_default_ttl_days, 0);
         assert_eq!(cfg.lifecycle.archival.max_event_bytes, 0);
     }
+}
+
+#[test]
+fn upgraded_policy_keeps_manual_inbox_review_only() {
+    let mut cfg: PolicyConfig = toml::from_str(
+        "[lifecycle.dreaming]\nenabled = true\ntrigger = 'session_threshold'\nauto_apply_low_risk = true",
+    ).unwrap();
+    PolicyStore::normalize_legacy(&mut cfg);
+    let d = cfg.lifecycle.dreaming;
+    assert!(!d.enabled && !d.auto_apply_low_risk && d.require_human_review);
+    assert!(!d.promote_hot_notes && !d.demote_cold_index && !d.compile_wiki);
+    assert!(!cfg.lifecycle.archival.enabled && !d.verify_against_transcripts);
 }

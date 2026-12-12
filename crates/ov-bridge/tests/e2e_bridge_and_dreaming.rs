@@ -1002,11 +1002,12 @@ async fn e2e_failed_commit_can_retry_without_replaying_messages() {
 
     let db = DesktopDb::open(&path).unwrap();
     let evidence = db.recent_committed_transcripts_for_profile(&profile, 0, 10).unwrap();
-    assert_eq!(evidence.len(), 1);
-    assert_eq!(evidence[0].session_key, "session");
-    assert_eq!(evidence[0].role, "assistant");
-    assert_eq!(evidence[0].content, "one decision");
-    assert_eq!(db.max_committed_outbox_seq_for_profile(&profile).unwrap(), evidence[0].seq);
+    assert!(evidence.is_empty());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let committed: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM capture_outbox WHERE state='committed' AND content=''", [], |r| r.get(0)
+    ).unwrap();
+    assert_eq!(committed, 1);
 }
 
 #[tokio::test]
@@ -1685,7 +1686,8 @@ async fn e2e_transcript_verification_advances_only_past_evidence_used_on_mutable
     }));
     let url = start_mock_openviking_server(state.clone()).await;
     let client = test_client(&url, "transcripts");
-    let db = DesktopDb::open_in_memory().unwrap();
+    let legacy = tempfile::NamedTempFile::new().unwrap();
+    let db = DesktopDb::open(legacy.path()).unwrap();
     let profile = client.profile_key();
     let cursor_key = format!("dreaming.last_transcript_seq.{profile}");
     let mut policy = PolicyConfig::default();
@@ -1695,13 +1697,15 @@ async fn e2e_transcript_verification_advances_only_past_evidence_used_on_mutable
     dreaming.incremental_mode = false;
     dreaming.reflector_mode = ReflectorMode::OpenaiCompatible;
     dreaming.reflector_endpoint = format!("{url}/v1");
-    let messages: Vec<_> = (0..35).map(|i| ov_core::capture::CapturedMessage {
-        key: format!("turn-{i}"),
-        role: "user".into(),
-        content: format!("turn-{i:02} {}", "x".repeat(180)),
-    }).collect();
-    db.enqueue_capture(&profile, "transcript", "codex", "viking://resources/projects/demo/", None, &messages, true).unwrap();
-    ov_core::capture::sync_capture(&db, &client, 0, false).await.unwrap();
+    // Seed a pre-upgrade database. New commits retain no transcript copies.
+    let conn = rusqlite::Connection::open(legacy.path()).unwrap();
+    for i in 0..35 {
+        conn.execute(
+            "INSERT INTO committed_transcript_evidence (profile_key, session_key, role, content, committed_at)
+             VALUES (?1, 'transcript', 'user', ?2, 1)",
+            [&profile, &format!("turn-{i:02} {}", "x".repeat(180))],
+        ).unwrap();
+    }
     let rows = db.recent_committed_transcripts_for_profile(&profile, 0, 35).unwrap();
     assert_eq!(rows.len(), 35);
 
@@ -1732,6 +1736,8 @@ async fn e2e_transcript_verification_advances_only_past_evidence_used_on_mutable
     run_dreaming(&client, &db, &policy, "e2e").await.unwrap();
     let guard = state.lock().unwrap();
     assert!(guard.transcript_prompts[1].contains("turn-17"));
+    assert_eq!(db.clear_legacy_transcripts("other").unwrap(), 0);
+    assert_eq!(db.clear_legacy_transcripts(&profile).unwrap(), 35);
     assert!(!guard.transcript_prompts[1].contains("turn-16"));
 }
 

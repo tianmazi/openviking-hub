@@ -804,6 +804,12 @@ impl DesktopDb {
         Ok(())
     }
 
+    pub fn clear_legacy_transcripts(&self, profile_key: &str) -> Result<usize, String> {
+        self.lock_conn()?.execute(
+            "DELETE FROM committed_transcript_evidence WHERE profile_key = ?1", [profile_key],
+        ).map_err(|e| e.to_string())
+    }
+
     pub fn recent_committed_transcripts_for_profile(
         &self,
         profile_key: &str,
